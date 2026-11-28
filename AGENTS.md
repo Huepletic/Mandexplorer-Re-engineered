@@ -160,8 +160,45 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
 - Not yet extended: recording, `--reverse-video` and interactive pan/zoom still
   treat `width` as f64 (`struct view_state` keeps an f64 width), so deep scenes
   should be rendered from a loaded `.sce`, not navigated or turned into a
-  video. That, the O(N) reference generation and the iteration ceiling remain
-  stage 6 (rebasing/skips).
+  video.
+
+## Reference rebasing (stage 6)
+- The reference no longer has to span all `iter_max`. `struct orbit` carries
+  `ref_len` (the index at which the renderer rebases) in addition to `n` (the
+  highest valid `orbit_at` index). Without a cap they are equal and the old
+  behaviour is bit-exact.
+- `MANDEX_REF_CAP=N` generates only `min(iter_max, N)` reference iterations.
+  `MANDEX_REF_AUTO=1` caps at `min(iter_max / MANDEX_REF_AUTO_C,
+  MANDEX_REF_AUTO_MAX)` (defaults 16 and 2^22), which keeps generation bounded
+  even when `iter_max` is in the trillions. `MANDEX_REF_STATS=1` prints the
+  generated length and the chosen `ref_len`.
+- After generation the cap is snapped down to the last record-min period
+  candidate `<= cap`. At a record minimum `|Z|` is small, so after rebasing the
+  travelling perturbation stays small and BLA/MPA skips remain usable.
+- Both renderers rebase when `iter_orbit` reaches `ref_len`: `eps := z`,
+  `iter_orbit := 0`. This is exact because `Z_0 = 0`, so `z` is continuous and
+  only the decomposition changes. Skip conditions are clamped to `ref_len` and
+  `bla_try_skip()` rejects a level whose span would overshoot.
+- Rebasing also fixes a BLA inefficiency: uncapped, `iter_orbit / 32` accumulates
+  trailing zeros over millions of steps, so late in the reference only small
+  levels qualify. A capped reference keeps the index small, so big skips stay
+  available for the whole render.
+- Capped references disable the GPU: the kernel walks the reference linearly and
+  cannot wrap.
+- Validation: `default.sce` unchanged; mid scene `20261126_002836.sce`
+  with `ref_len = 661` (0.5% of 131072) byte-identical; deep scene
+  `20261126_071203.sce` with `ref_len = 263856` (1.6% of 16.7M), MD5
+  `96ac31aeb421f2737a2289edd38d19e3`, 2 frames in 11 s vs ~4.4 min uncapped.
+- Caveat: the 2^25 regression scene `20261126_091423.sce` is **not**
+  byte-identical when capped. Any cap tested (263k, 3.8M, 8.4M) renders
+  all-inside there, while the uncapped BLA render escapes everywhere. An exact
+  MPFR deep-check (`MANDEX_DEEP_FORCE=1 MANDEX_DEEP_CHECK=1`, 8M iterations)
+  reports all 16 sampled pixels inside, so the uncapped BLA escape looks like a
+  truncation artefact rather than truth. Capping is therefore opt-in and must be
+  checked per scene; it can also expose latent BLA inaccuracy at shallow depth.
+- Not yet addressed: an automatic rule that only caps when the reference is
+  genuinely periodic (the perturbation stays small across the wrap). Until then,
+  `MANDEX_REF_CAP` is the explicit knob.
 
 ## Iteration ceiling
 - `MAX_ITER_MAX` is **33554432** (2^25, was 2^24). It is a hard clamp in

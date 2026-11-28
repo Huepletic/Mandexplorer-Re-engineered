@@ -19,6 +19,9 @@
 // 16 bytes/iteration.
 
 #define ORBIT_STRIDE 4096
+// Record-minima candidates below this length are ignored when choosing a
+// rebase point for a capped reference (stage 6).
+#define ORBIT_MIN_PERIOD 4
 // 2^25 iterations need 512 MiB + 16 bytes for the mirror.  Without it BLA
 // rebuilds regenerate the whole orbit through MPFR on every vibe frame, which
 // is far more expensive than the mirror itself.
@@ -39,6 +42,7 @@ struct orbit
 {
   bool valid;
   u64 n;                 // highest valid iteration index
+  u64 ref_len;           // renderer must rebase on reaching this index (<= n)
   u64 stride;            // checkpoint interval
   mpfr_prec_t prec;      // precision of the generation pass
   usize count;           // number of checkpoints
@@ -57,6 +61,9 @@ struct orbit
   usize period_count;
   usize period_cap;
   u64 fpg_limit;
+
+  // Debug: highest reference index read through orbit_at since generation.
+  u64 max_read;
 };
 
 // Return true to abandon generation (the caller changed generation).

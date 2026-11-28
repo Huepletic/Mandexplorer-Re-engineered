@@ -303,7 +303,7 @@ bla_build (struct bla_table *t, struct orbit *orbit,
 bool
 bla_try_skip (const struct bla_table *t, u64 ref_iter,
               f64 *eps_re, f64 *eps_im, f64 *der_re, f64 *der_im,
-              f64 dc_re, f64 dc_im, u64 *span)
+              f64 dc_re, f64 dc_im, u64 max_iter, u64 *span)
 {
   if (!t->valid || ref_iter % BLA_BASE_STEP != 0)
     return false;
@@ -333,6 +333,9 @@ bla_try_skip (const struct bla_table *t, u64 ref_iter,
   for (; level >= 0; --level)
     {
       const u64 idx = unit >> level;
+
+      if (ref_iter + ((u64) BLA_BASE_STEP << level) > max_iter)
+        continue;
 
       if (idx >= (u64) t->counts[level])
         continue;

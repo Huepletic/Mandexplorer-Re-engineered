@@ -1463,7 +1463,7 @@ compute_orbit (void *argument)
   if (!deep && bla_enabled && s.scene->width <= 1e-12)
     {
       const f64 shift = hypot (delta_c_re, delta_c_im);
-      bla_build (&bla_table, &reference_orbit, s.scene->iter_max,
+      bla_build (&bla_table, &reference_orbit, reference_orbit.ref_len,
                  s.scene->width * 0.75 + shift, bla_margin);
     }
   else
@@ -2085,6 +2085,13 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
   const f64 bailout2 = s.scene->bailout * s.scene->bailout;
 
+  // Stage 6: a capped reference must be rebased (perturbation := z, index := 0)
+  // when the renderer reaches its end.  Rebasing is exact because Z_0 = 0, so
+  // z stays continuous; only the reference length changes.  Without a cap
+  // ref_len == iter_max and none of the checks below change behaviour.
+  const u64 ref_len = reference_orbit.ref_len ? reference_orbit.ref_len
+                                              : s.scene->iter_max;
+
   while (iter < s.scene->iter_max)
     {
       if (s.work_generation != atomic_load (&s.generation))
@@ -2104,7 +2111,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                             delta_re, delta_im,
                             &pe_re, &pe_im, &pd_re, &pd_im, &span)
               && span > 0 && iter + span <= s.scene->iter_max
-              && iter_orbit + span <= s.scene->iter_max)
+              && iter_orbit + span <= ref_len)
             {
               epsilon_re = pe_re;
               epsilon_im = pe_im;
@@ -2135,7 +2142,8 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                   return fmax (0.0, iter + 1 - log (log (z2) * 0.5) / F64_LN2);
                 }
 
-              if (epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
+              if (iter_orbit >= ref_len
+                  || epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
                 {
                   epsilon_re = zr;
                   epsilon_im = zi;
@@ -2157,7 +2165,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                            delta_re, delta_im, deriv_re, deriv_im,
                            &pe_re, &pe_im, &pd_re, &pd_im, &span)
               && span > 0 && iter + span <= s.scene->iter_max
-              && iter_orbit + span <= s.scene->iter_max)
+              && iter_orbit + span <= ref_len)
             {
               epsilon_re = pe_re;
               epsilon_im = pe_im;
@@ -2188,7 +2196,8 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                   return fmax (0.0, iter + 1 - log (log (z2) * 0.5) / F64_LN2);
                 }
 
-              if (epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
+              if (iter_orbit >= ref_len
+                  || epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
                 {
                   epsilon_re = zr;
                   epsilon_im = zi;
@@ -2201,11 +2210,11 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
       if (bla_table.valid
           && iter_orbit % BLA_BASE_STEP == 0
-          && iter_orbit + BLA_BASE_STEP <= s.scene->iter_max
+          && iter_orbit + BLA_BASE_STEP <= ref_len
           && iter + BLA_BASE_STEP <= s.scene->iter_max
           && bla_try_skip (&bla_table, iter_orbit,
                            &epsilon_re, &epsilon_im, &deriv_re, &deriv_im,
-                           delta_re, delta_im, &span))
+                           delta_re, delta_im, ref_len, &span))
         {
           iter += span;
           iter_orbit += span;
@@ -2231,7 +2240,8 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
               return fmax (0.0, iter + 1 - log (log (z2) * 0.5) / F64_LN2);
             }
 
-          if (epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
+          if (iter_orbit >= ref_len
+              || epsilon_re * epsilon_re + epsilon_im * epsilon_im > z2 / 2.0)
             {
               epsilon_re = zr;
               epsilon_im = zi;
@@ -2322,7 +2332,8 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
       iter++;
       iter_orbit++;
 
-      if (epsilon_re * epsilon_re + epsilon_im * epsilon_im > z_mag2 / 2)
+      if (iter_orbit >= ref_len
+          || epsilon_re * epsilon_re + epsilon_im * epsilon_im > z_mag2 / 2)
         {
           epsilon_re = z_re;
           epsilon_im = z_im;
@@ -2367,6 +2378,10 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
   const f64 log2_bailout2 = 2.0 * log2 (s.scene->bailout);
   const bool check_period = period_tol > 1e-61;
   const f64 log2_tol = check_period ? log2 (period_tol) : 0.0;
+
+  // Stage 6: rebase on reaching the reference end (see mandelbrot()).
+  const u64 ref_len = reference_orbit.ref_len ? reference_orbit.ref_len
+                                              : s.scene->iter_max;
 
   while (iter < s.scene->iter_max)
     {
@@ -2454,7 +2469,9 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
 
       // Rebase when the perturbation is no longer small:
       // |eps|^2 > |z|^2 / 2  <=>  2*log2|eps| > 2*log2|z| - 1.
-      if (2.0 * dcx_log2_abs (eps) > 2.0 * lz - 1.0)
+      // Also rebase at the end of a capped reference (stage 6).
+      if (iter_orbit >= ref_len
+          || 2.0 * dcx_log2_abs (eps) > 2.0 * lz - 1.0)
         {
           eps = z1;
           iter_orbit = 0;
@@ -4431,7 +4448,7 @@ main (i32 argc, char **argv)
                   // both the delta and the current width.
                   if (vibe && bla_enabled && s.scene->width <= 1e-12)
                     bla_build (&bla_table, &reference_orbit,
-                               s.scene->iter_max,
+                               reference_orbit.ref_len,
                                s.scene->width * 0.75
                                + hypot (delta_c_re, delta_c_im),
                                bla_margin);
@@ -4483,6 +4500,9 @@ main (i32 argc, char **argv)
                 !vibe
                 && !scene_is_deep (s.scene)
                 && !deep_force
+                // A capped reference must be rebased by the CPU loop; the GPU
+                // kernel walks the reference linearly and cannot wrap.
+                && reference_orbit.ref_len >= s.scene->iter_max
                 && gpu_is_available ()
                 && !preview_mode
                 && orbit_has_flat (&reference_orbit)
@@ -4678,6 +4698,15 @@ main (i32 argc, char **argv)
           if (s.tiles_done == n_tiles ())
             {
               compute_image_total = SDL_GetTicks () - compute_image_start;
+
+              if (getenv ("MANDEX_ORBIT_STATS"))
+                fprintf (stderr,
+                         "orbit stats: n=%llu max_read=%llu (%.4f of n)\n",
+                         (unsigned long long) reference_orbit.n,
+                         (unsigned long long) reference_orbit.max_read,
+                         reference_orbit.n
+                           ? (f64) reference_orbit.max_read / (f64) reference_orbit.n
+                           : 0.0);
 
               // The buffer now holds a full frame for the current scene.
               canvas_frozen = false;

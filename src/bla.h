@@ -31,8 +31,10 @@ void bla_build (struct bla_table *t, struct orbit *orbit,
                 u64 n, f64 max_delta, f64 margin);
 void bla_clear (struct bla_table *t);
 
+// `max_iter` is the largest reference index the caller may land on (the
+// reference rebase point).  A level whose span would overshoot it is skipped.
 bool bla_try_skip (const struct bla_table *t, u64 ref_iter,
                    f64 *eps_re, f64 *eps_im, f64 *der_re, f64 *der_im,
-                   f64 dc_re, f64 dc_im, u64 *span);
+                   f64 dc_re, f64 dc_im, u64 max_iter, u64 *span);
 
 #endif // BLA_H

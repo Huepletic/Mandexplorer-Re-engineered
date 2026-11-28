@@ -1,6 +1,10 @@
 #include "orbit.h"
 #include "config.h"
 
+// Debug-only (MANDEX_ORBIT_STATS): record the highest index read.  Off by
+// default so the hot orbit_at path never writes a shared field.
+static bool orbit_track_reads = false;
+
 // One step of z <- z^2 + c.  Generation and segment regeneration MUST share
 // this function: MPFR is deterministic, so identical operations at identical
 // precision reproduce bit-identical doubles.
@@ -119,6 +123,11 @@ orbit_init (struct orbit *o)
 
   o->stride = ORBIT_STRIDE;
 
+  // Read tracking is debug-only: updating a shared field from every worker is
+  // false sharing and measurably slows a deep render.
+  if (getenv ("MANDEX_ORBIT_STATS"))
+    orbit_track_reads = true;
+
   const char *env = getenv ("MANDEX_ORBIT_STRIDE");
 
   if (env)
@@ -156,10 +165,72 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
                 mpfr_prec_t prec, f64 dc_max, bool allow_flat,
                 orbit_cancel_fn cancel, void *cancel_arg)
 {
+  // Stage 6: a capped reference is only generated up to `ref_len`, and the
+  // renderer rebases (z becomes the new perturbation, index resets to 0)
+  // whenever it reaches it.  Rebasing is exact (Z_0 = 0), so this only trades
+  // skip accuracy for generation time.  Without a cap ref_len == n and every
+  // existing check reduces to the old one.
+  const u64 requested_n = n;
+  u64 ref_cap = n;
+  bool auto_cap = false;
+
+  const char *cap_env = getenv ("MANDEX_REF_CAP");
+
+  if (cap_env)
+    {
+      const long long v = strtoll (cap_env, NULL, 10);
+
+      if (v > 0 && (u64) v < ref_cap)
+        ref_cap = (u64) v;
+    }
+
+  if (getenv ("MANDEX_REF_AUTO"))
+    {
+      auto_cap = true;
+
+      long div = 16;
+      // Absolute ceiling, so the cap stays practical when N is enormous
+      // (trillions).  0 disables the ceiling.
+      u64 auto_max = (u64) 1 << 22;
+
+      const char *d_env = getenv ("MANDEX_REF_AUTO_C");
+
+      if (d_env)
+        {
+          const long v = strtol (d_env, NULL, 10);
+
+          if (v >= 2 && v <= 1000000)
+            div = v;
+        }
+
+      const char *m_env = getenv ("MANDEX_REF_AUTO_MAX");
+
+      if (m_env)
+        {
+          const long long v = strtoll (m_env, NULL, 10);
+
+          if (v >= 0)
+            auto_max = (u64) v;
+        }
+
+      u64 b = n / (u64) div;
+
+      if (auto_max > 0 && b > auto_max)
+        b = auto_max;
+
+      if (b >= 1024 && b < ref_cap)
+        ref_cap = b;
+    }
+
+  const u64 gen_to = ref_cap;
+  n = gen_to;
+
   orbit_release_checkpoints (o);
   o->valid = false;
   o->n = n;
+  o->ref_len = n;
   o->prec = prec;
+  o->max_read = 0;
   o->count = n / o->stride + 1;
 
   mpfr_set (o->c_re, c_re, MPFR_RNDN);
@@ -319,6 +390,36 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
   if (!o->fpg_limit)
     o->fpg_limit = n;
 
+  // Stage 6: when generation was capped, snap the rebase point to the last
+  // record-min period candidate <= n.  At a record minimum |Z_p| is small, so
+  // after rebasing (perturbation := z, index := 0) the perturbation stays small
+  // and the skip tables remain usable.  Generation already stopped at n, so
+  // snapping never adds work.
+  if (gen_to < requested_n)
+    {
+      u64 ref_len = gen_to;
+
+      for (usize i = 0; i < o->period_count; ++i)
+        {
+          const u64 p = o->periods[i].iter;
+
+          if (p >= ORBIT_MIN_PERIOD && p <= gen_to)
+            ref_len = p;
+        }
+
+      o->ref_len = ref_len;
+      o->n = ref_len;
+    }
+
+  if (getenv ("MANDEX_REF_STATS"))
+    fprintf (stderr,
+             "reference: generated %llu of %llu, ref_len %llu (%.2f%%),"
+             " periods %zu%s\n",
+             (unsigned long long) gen_to, (unsigned long long) requested_n,
+             (unsigned long long) o->ref_len,
+             100.0 * (f64) o->ref_len / (f64) requested_n,
+             o->period_count, auto_cap ? " [auto]" : "");
+
   const char *periods_env = getenv ("MANDEX_DUMP_PERIODS");
 
   if (periods_env)
@@ -427,6 +528,9 @@ orbit_at (struct orbit *o, u64 j, f64 *re, f64 *im)
 {
   if (!o || !o->valid || j > o->n)
     return false;
+
+  if (orbit_track_reads && j > o->max_read)
+    o->max_read = j;
 
   if (o->flat_re)
     {

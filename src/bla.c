@@ -1,4 +1,5 @@
 #include "bla.h"
+#include "deep.h"
 
 // H = mantissa (double, normalised to [0.5,1)) times 2^e.
 struct h
@@ -113,7 +114,7 @@ bla_clear (struct bla_table *t)
 
 void
 bla_build (struct bla_table *t, struct orbit *orbit,
-           u64 n, f64 max_delta, f64 margin)
+           u64 n, f64 md_log, f64 margin)
 {
   bla_clear (t);
 
@@ -143,7 +144,6 @@ bla_build (struct bla_table *t, struct orbit *orbit,
   // TOLERANCE = 2^-16; the first neglected term is cubic because the E/C/D
   // terms are carried, so the per-iteration budget is half the log2 budget.
   const f64 tol_log = -16.0;
-  const f64 md_log = max_delta > 0.0 ? log2 (max_delta) : -INFINITY;
 
   const struct h one = { 1.0, 0.0, 0 };
   const struct h zero = { 0.0, 0.0, 0 };
@@ -368,6 +368,79 @@ bla_try_skip (const struct bla_table *t, u64 ref_iter,
       *eps_im = ldexp (dz.y, dz.e);
       *der_re = ldexp (der.x, der.e);
       *der_im = ldexp (der.y, der.e);
+      *span = (u64) BLA_BASE_STEP << level;
+
+      return true;
+    }
+
+  return false;
+}
+
+
+// Deep variant of bla_try_skip().  struct h and struct dcx have the same layout
+// (f64 mantissa pair + i32 exponent), so the polynomial is identical; only the
+// precheck (log2|eps| from the exponent instead of eps^2) and the write-back
+// (no ldexp) differ.
+bool
+bla_try_skip_dcx (const struct bla_table *t, u64 ref_iter,
+                  struct dcx *eps, struct dcx *deriv, struct dcx dc,
+                  u64 max_iter, u64 *span)
+{
+  if (!t->valid || ref_iter % BLA_BASE_STEP != 0)
+    return false;
+
+  const u64 unit = ref_iter / BLA_BASE_STEP;
+  const f64 dz_log = dcx_log2_abs (*eps);
+
+  i32 level = t->levels - 1;
+
+  if (unit != 0)
+    {
+      const i32 zeros = __builtin_ctzll (unit);
+      if (zeros < level)
+        level = zeros;
+    }
+
+  for (; level >= 0; --level)
+    {
+      const u64 idx = unit >> level;
+
+      if (ref_iter + ((u64) BLA_BASE_STEP << level) > max_iter)
+        continue;
+
+      if (idx >= (u64) t->counts[level])
+        continue;
+
+      const usize base = ((usize) t->offsets[level] + (usize) idx) * BLA_ENTRY_DOUBLES;
+      const f64 *d = t->data + base;
+
+      if (!(d[15] > BLA_NEVER) || !(dz_log + t->margin <= d[15]))
+        continue;
+
+      struct h dz = { eps->x, eps->y, eps->e };
+      struct h der = { deriv->x, deriv->y, deriv->e };
+      const struct h delta0 = { dc.x, dc.y, dc.e };
+
+      struct h a = { d[0], d[1], (i32) d[2] };
+      struct h b = { d[3], d[4], (i32) d[5] };
+      struct h c = { d[6], d[7], (i32) d[8] };
+      struct h dd = { d[9], d[10], (i32) d[11] };
+      struct h e = { d[12], d[13], (i32) d[14] };
+
+      struct h out = hadd (hmul (a, dz), hmul (b, delta0));
+      out = hadd (out, hmul (c, hmul (dz, dz)));
+      out = hadd (out, hmul (dd, hmul (dz, delta0)));
+      out = hadd (out, hmul (e, hmul (delta0, delta0)));
+
+      der = hadd (hmul (a, der), b);
+      dz = out;
+
+      eps->x = dz.x;
+      eps->y = dz.y;
+      eps->e = dz.e;
+      deriv->x = der.x;
+      deriv->y = der.y;
+      deriv->e = der.e;
       *span = (u64) BLA_BASE_STEP << level;
 
       return true;

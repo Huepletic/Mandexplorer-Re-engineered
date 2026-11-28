@@ -27,8 +27,11 @@ struct bla_table
   bool valid;
 };
 
+// `md_log` is log2 of the largest |dc| over the tile (the extended-range width
+// is passed in log space so deep scenes -- where the width underflows f64 --
+// work too).
 void bla_build (struct bla_table *t, struct orbit *orbit,
-                u64 n, f64 max_delta, f64 margin);
+                u64 n, f64 md_log, f64 margin);
 void bla_clear (struct bla_table *t);
 
 // `max_iter` is the largest reference index the caller may land on (the
@@ -36,5 +39,12 @@ void bla_clear (struct bla_table *t);
 bool bla_try_skip (const struct bla_table *t, u64 ref_iter,
                    f64 *eps_re, f64 *eps_im, f64 *der_re, f64 *der_im,
                    f64 dc_re, f64 dc_im, u64 max_iter, u64 *span);
+
+// Deep variant: eps/deriv/dc are extended-exponent (struct dcx) because at
+// depth they are far below f64.  Same table, same guard, in log space.
+struct dcx;
+bool bla_try_skip_dcx (const struct bla_table *t, u64 ref_iter,
+                       struct dcx *eps, struct dcx *deriv, struct dcx dc,
+                       u64 max_iter, u64 *span);
 
 #endif // BLA_H

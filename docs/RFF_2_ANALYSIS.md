@@ -283,7 +283,12 @@ refIteration += pa.skip;
    mantissa+exponent тип; `mandelbrot_deep()` повторяет цикл пертурбации, но
    `dc`, `eps` и производная живут в `dcx`, а escape/smooth/период/rebase
    считаются в лог-пространстве. Референс остаётся f64 (значения O(1)).
-   BLA/MPA/PA/GPU для глубоких сцен отключены (их guard строится из f64 `dc`).
+   MPA/PA/GPU для глубоких сцен отключены (их guard строится из f64 `dc`);
+   **BLA работает и на deep**: `bla_build()` принимает `log2(dc_max)`, а
+   `mandelbrot_deep()` применяет skip через `bla_try_skip_dcx()` (`struct h` и
+   `struct dcx` совпадают по layout). Deep-рендер теперь приближён в пределах
+   бюджета BLA 2^-16, как и f64-путь; `MANDEX_BLA=0` возвращает точный
+   непропускаемый проход (deep400: 7 с → 1 с, d7_mis3: отличие ≤1 LSB).
    Проверка `MANDEX_DEEP_CHECK=1` сравнивает с точной MPFR-орбитой: на 1e-14 —
    16/16 escape, 0 расхождений, Δiter ≤ 1; на 1e-400 — совпадение на всех
    сэмплах. Пока не расширены recording, `--reverse-video` и интерактивный

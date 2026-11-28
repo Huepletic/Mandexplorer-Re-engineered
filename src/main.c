@@ -1457,16 +1457,23 @@ compute_orbit (void *argument)
 
   // At shallow depths the skipped fraction is too small to pay for the
   // extended-exponent polynomial, so only engage BLA for real deep zooms.
-  // Deep scenes (stage 5 width representation) are excluded for now: their
-  // |dc| bound is far below f64, so bla/mpa/pa would be built with a useless
-  // radius.  The deep perturbation path handles them without skips.
+  // MPA/PA still need their dc_max as a plain f64 bound, which underflows at
+  // depth, so they stay off for deep scenes; BLA below carries it in log2 and
+  // does run on deep scenes.
   const bool deep = scene_is_deep (s.scene);
 
-  if (!deep && bla_enabled && s.scene->width <= 1e-12)
+  // BLA is enabled for shallow views (width <= 1e-12) and for deep scenes.
+  // dc_max is passed as log2 because at depth the width itself underflows f64;
+  // for a deep scene `s.scene->width` is the mantissa of width*2^width_exp.
+  if (bla_enabled && (deep || s.scene->width <= 1e-12))
     {
-      const f64 shift = hypot (delta_c_re, delta_c_im);
+      const f64 md_log =
+        deep ? scene_log2_width (s.scene) + log2 (0.75)
+             : log2 (s.scene->width * 0.75
+                     + hypot (delta_c_re, delta_c_im));
+
       bla_build (&bla_table, &reference_orbit, reference_orbit.ref_len,
-                 s.scene->width * 0.75 + shift, bla_margin);
+                 md_log, bla_margin);
     }
   else
     bla_clear (&bla_table);
@@ -2389,6 +2396,55 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
     {
       if (s.work_generation != atomic_load (&s.generation))
         return 0.0;
+
+      // Stage 7b: BLA works on deep scenes too.  The perturbation lives far
+      // below f64, but the reference coefficients are O(1), so the same
+      // bilinear map is applied through bla_try_skip_dcx() in the
+      // extended-exponent representation.
+      if (bla_table.valid
+          && iter_orbit % BLA_BASE_STEP == 0
+          && iter_orbit + BLA_BASE_STEP <= ref_len
+          && iter + BLA_BASE_STEP <= s.scene->iter_max)
+        {
+          u64 span = 0;
+
+          if (bla_try_skip_dcx (&bla_table, iter_orbit, &eps, &deriv, dc,
+                                ref_len, &span))
+            {
+              iter += span;
+              iter_orbit += span;
+
+              f64 rr2, ri2;
+
+              if (!orbit_at (&reference_orbit, iter_orbit, &rr2, &ri2))
+                return 0.0;
+
+              const struct dcx zz = dcx_add_d (eps, rr2, ri2);
+              const f64 lzz = dcx_log2_abs (zz);
+
+              if (2.0 * lzz > log2_bailout2)
+                {
+                  const struct dcx p = dcx_mul (zz, dcx_conj (deriv));
+                  const f64 len = hypot (p.x, p.y);
+
+                  if (nx) *nx = len > 0.0 ? p.x / len : 0.0;
+                  if (ny) *ny = len > 0.0 ? p.y / len : 0.0;
+
+                  const f64 lnz = lzz * F64_LN2;
+
+                  return fmax (0.0, (f64) (iter + 1) - log (lnz) / F64_LN2);
+                }
+
+              if (iter_orbit >= ref_len
+                  || 2.0 * dcx_log2_abs (eps) > 2.0 * lzz - 1.0)
+                {
+                  eps = zz;
+                  iter_orbit = 0;
+                }
+
+              continue;
+            }
+        }
 
       f64 rr, ri;
 
@@ -4465,8 +4521,8 @@ main (i32 argc, char **argv)
                   if (vibe && bla_enabled && s.scene->width <= 1e-12)
                     bla_build (&bla_table, &reference_orbit,
                                reference_orbit.ref_len,
-                               s.scene->width * 0.75
-                               + hypot (delta_c_re, delta_c_im),
+                               log2 (s.scene->width * 0.75
+                                     + hypot (delta_c_re, delta_c_im)),
                                bla_margin);
 
                   // The MPA radius guard was built for the old dc_max.  A

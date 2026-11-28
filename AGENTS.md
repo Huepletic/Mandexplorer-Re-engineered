@@ -146,17 +146,24 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   period detection and rebasing are all done in log space so no intermediate
   needs an f64 magnitude. The gradient uses `z * conj(D)`, matching the f64
   path's lighting.
-- The worker selects the deep path when `scene_is_deep()`. BLA/MPA/PA and the
-  GPU are disabled for deep scenes: their radius guards are built from an f64
-  `dc` bound, which is exactly what this stage replaces. Deep renders are
-  therefore exact but unskipped (no speed-up yet).
+- The worker selects the deep path when `scene_is_deep()`. MPA/PA and the GPU
+  stay off for deep scenes (their radius guards are built from an f64 `dc`
+  bound, which underflows here). BLA now runs on deep scenes too: `bla_build()`
+  takes `log2(dc_max)` instead of `dc_max`, and `mandelbrot_deep()` applies the
+  skip through `bla_try_skip_dcx()` (`struct h` and `struct dcx` share the
+  layout, so the polynomial is the same; only the precheck and write-back use
+  the exponent). Deep renders are therefore approximate to BLA's 2^-16 budget
+  like the f64 path; `MANDEX_BLA=0` restores the exact unskipped walk.
 - Validation: `MANDEX_DEEP_CHECK=1` compares `mandelbrot_deep()` with a naive
   exact MPFR orbit on a 4x4 pixel grid. On the 1e-14 boundary scene it reports
   16/16 escaped, 0 mismatches, max iteration delta 1 (smooth-colour alignment)
   and `nu` within 0.45 of the f64 path. At 1e-400 it matches the exact orbit on
-  every sample (`mis3` centre escapes, `seahorse`/`real2` stay inside).
-  `MANDEX_DEEP_FORCE=1` runs the deep path on a shallow scene, which is how the
-  arithmetic is A/B tested against the f64 path.
+  every sample (`mis3` centre escapes, `seahorse`/`real2` stay inside). With BLA
+  enabled on the 1e-400 scenes the check still reports 0 mismatches and 0
+  iteration delta (`mis3`, `deep400`); the rendered image differs from the
+  unskipped walk by at most 1 colour LSB per channel. `MANDEX_DEEP_FORCE=1` runs
+  the deep path on a shallow scene, which is how the arithmetic is A/B tested
+  against the f64 path.
 - Headless single-frame render: `MANDEX_DUMP_ONCE=1` (with `MANDEX_DUMP=dir/`)
   writes the first completed interactive frame and exits, without the video
   pipeline. Used to test deep scenes under `SDL_VIDEODRIVER=dummy`.

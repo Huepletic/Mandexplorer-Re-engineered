@@ -207,6 +207,33 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   generating all N. `MANDEX_REF_CAP` is the explicit knob for validated interior
   views.
 
+## Reference length from the reference's own termination (stage 7a)
+- RFF's generator does not walk `iter_max` iterations: its loop is
+  `while (tryUpdateAnBn(...) && z0.norm_sqr() < bailoutSqr)` and its
+  `longestPeriod` (which becomes the render's rebase point
+  `maxRefIteration`) is simply wherever that loop stopped. The reference is
+  therefore at most "as long as it stays inside".
+- We mirror that: `orbit_generate` always records `orbit->escape_iter` (the
+  first iteration with `|z|^2 > bailout^2`, 0 if none, `bailout` now passed in).
+  `MANDEX_REF_AUTO=1` stops the generation walk there and sets
+  `ref_len = escape_iter` -- no record-min snapping, because RFF rebases exactly
+  at the termination point and snapping a boundary reference one period back is
+  what turned the 2^25 fixture all-inside.
+- This is safe in both directions: for a boundary view the reference escapes and
+  every pixel of the tile escapes around the same iteration, so the tail is never
+  read; for an interior view the reference never escapes and the cap does not
+  fire at all (the fraction knob `MANDEX_REF_DIV` / `MANDEX_REF_DIV_MAX` remains
+  for those).
+- Validation: `default.sce` (no escape) unchanged;
+  mid `20261126_002836.sce` (escape 2126) and deep `20261126_071203.sce`
+  (escape 4385977) byte-identical (`63d35048...`, `96ac31...`); deep generation
+  drops from 16.7M to 4.39M iterations and the render from ~4.4 min uncapped to
+  ~2.4 min.
+- The plain `MANDEX_REF_CAP=N` hard cap and its record-min snap remain available
+  and are still the fastest option *on scenes where they were validated*
+  (deep `ref_len = 263856` gives the same `96ac31...` in 11 s), but they are
+  opt-in and scene-dependent.
+
 ## Iteration ceiling
 - `MAX_ITER_MAX` is **33554432** (2^25, was 2^24). It is a hard clamp in
   `apply_iter_max()`, the adaptive controller and the reverse-video generator;

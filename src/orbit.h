@@ -62,6 +62,11 @@ struct orbit
   usize period_cap;
   u64 fpg_limit;
 
+  // First iteration where |z|^2 exceeds bailout^2 (0 = the reference never
+  // escapes within n).  RFF's generator stops walking the reference here; it is
+  // also the natural reference length for a boundary view (stage 7).
+  u64 escape_iter;
+
   // Debug: highest reference index read through orbit_at since generation.
   u64 max_read;
 };
@@ -75,7 +80,8 @@ void orbit_invalidate (struct orbit *o);
 
 bool orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re,
                      const mpfr_t c_im, mpfr_prec_t prec, f64 dc_max,
-                     bool allow_flat, orbit_cancel_fn cancel, void *cancel_arg);
+                     f64 bailout, bool allow_flat, orbit_cancel_fn cancel,
+                     void *cancel_arg);
 
 // Thread-safe: each calling thread owns its own regenerating window.
 bool orbit_at (struct orbit *o, u64 j, f64 *re, f64 *im);

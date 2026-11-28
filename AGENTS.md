@@ -23,6 +23,9 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
 
 ## Period detection
 - Threshold in `main.c` (~line 904): `period_tol > 1e-61 && ...`. Default 1e-40. Tunable via global `period_tol`.
+- `MANDEX_PERIOD_TOL=v` overrides it (`0` disables, same as the interactive `,`
+  down to 1e-61). Used to tell a real cycle apart from a false one under
+  reference wrapping.
 
 ## Vibe zoom
 - The display thread only presents the last complete texture; orbit and GPU/CPU rendering run outside it.
@@ -189,16 +192,20 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   with `ref_len = 661` (0.5% of 131072) byte-identical; deep scene
   `20261126_071203.sce` with `ref_len = 263856` (1.6% of 16.7M), MD5
   `96ac31aeb421f2737a2289edd38d19e3`, 2 frames in 11 s vs ~4.4 min uncapped.
-- Caveat: the 2^25 regression scene `20261126_091423.sce` is **not**
-  byte-identical when capped. Any cap tested (263k, 3.8M, 8.4M) renders
-  all-inside there, while the uncapped BLA render escapes everywhere. An exact
-  MPFR deep-check (`MANDEX_DEEP_FORCE=1 MANDEX_DEEP_CHECK=1`, 8M iterations)
-  reports all 16 sampled pixels inside, so the uncapped BLA escape looks like a
-  truncation artefact rather than truth. Capping is therefore opt-in and must be
-  checked per scene; it can also expose latent BLA inaccuracy at shallow depth.
-- Not yet addressed: an automatic rule that only caps when the reference is
-  genuinely periodic (the perturbation stays small across the wrap). Until then,
-  `MANDEX_REF_CAP` is the explicit knob.
+- Caveat: capping is only valid when the reference is genuinely periodic
+  (interior/minibrot view). For boundary views the reference drifts and escapes,
+  and wrapping it changes the dynamics. The 2^25 regression scene
+  `20261126_091423.sce` is such a case: an exact MPFR orbit
+  (`/tmp/opencode/exact_one`) escapes at ~15.9M iterations for every sampled
+  pixel, so the uncapped BLA escape is correct. Capped, the wrap makes the orbit
+  look periodic and `period_tol` (1e-40) reports it inside; with
+  `MANDEX_PERIOD_TOL=0` the capped render escapes again (0 inside), confirming
+  the failure mode is false period detection. So `MANDEX_REF_CAP`/`AUTO` are
+  opt-in and must be validated per scene; they are not yet a safe default.
+- Not yet addressed: a safe automatic rule (cap only when the reference really
+  returns to itself at view precision) and a cheaper way to detect that without
+  generating all N. `MANDEX_REF_CAP` is the explicit knob for validated interior
+  views.
 
 ## Iteration ceiling
 - `MAX_ITER_MAX` is **33554432** (2^25, was 2^24). It is a hard clamp in

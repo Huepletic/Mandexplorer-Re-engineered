@@ -2533,6 +2533,12 @@ deep_check_run (void)
 
         f64 dnx, dny;
         f64 fnx, fny;
+
+        // The check can run for many minutes; refresh the generation so a
+        // display-thread redraw does not make mandelbrot_deep() abort (which
+        // used to look like a mismatch on every sample).
+        s.work_generation = atomic_load (&s.generation);
+
         const f64 nu = mandelbrot_deep (dc, &dnx, &dny);
         const f64 nu_f = mandelbrot (dcx_re (dc), dcx_im (dc), &fnx, &fny);
 
@@ -2953,6 +2959,14 @@ main (i32 argc, char **argv)
 
   if (getenv ("MANDEX_DEEP_FORCE"))
     deep_force = true;
+
+  if (getenv ("MANDEX_PERIOD_TOL"))
+    {
+      const f64 v = strtod (getenv ("MANDEX_PERIOD_TOL"), NULL);
+
+      if (v >= 0.0)
+        period_tol = v;
+    }
 
   dump_prefix = getenv ("MANDEX_DUMP");
 

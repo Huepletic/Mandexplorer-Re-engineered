@@ -72,6 +72,21 @@ cex_log2 (struct cex v)
 }
 
 
+// a / b for extended-exponent complex values.  Both mantissas are normalised,
+// so the ratio is O(1) and only the exponents are subtracted.
+static struct cex
+cex_div (struct cex a, struct cex b)
+{
+  const f64 den = b.x * b.x + b.y * b.y;
+
+  if (den == 0.0 || !isfinite (den))
+    return (struct cex) { 0.0, 0.0, 0 };
+
+  return cex_norm ((a.x * b.x + a.y * b.y) / den,
+                   (a.y * b.x - a.x * b.y) / den, a.e - b.e);
+}
+
+
 static void
 orbit_release_checkpoints (struct orbit *o)
 {
@@ -107,6 +122,11 @@ orbit_release_buffers (struct orbit *o)
   o->period_count = 0;
   o->period_cap = 0;
   o->fpg_limit = 0;
+  o->fpg_z_re = 0.0;
+  o->fpg_z_im = 0.0;
+  o->fpg_bn_re = 0.0;
+  o->fpg_bn_im = 0.0;
+  o->fpg_bn_e = 0;
 
   free (o->flat_re);
   free (o->flat_im);
@@ -162,7 +182,7 @@ orbit_invalidate (struct orbit *o)
 
 bool
 orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
-                mpfr_prec_t prec, f64 dc_max, f64 bailout, bool allow_flat,
+                mpfr_prec_t prec, f64 dc_log2, f64 bailout, bool allow_flat,
                 orbit_cancel_fn cancel, void *cancel_arg)
 {
   // Stage 6: a capped reference is only generated up to `ref_len`, and the
@@ -295,16 +315,14 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
   mpfr_set_d (z_re, 0.0, MPFR_RNDN);
   mpfr_set_d (z_im, 0.0, MPFR_RNDN);
 
-  // FPG state (RFF MB2ReferenceGenerator::tryUpdateAnBn).  an = Π(2z_k),
-  // bn = bn*2z_k + 1 is the first-order perturbation w.r.t. c.  The guard
-  // |bn|*dcMax > |z|^2 marks where a linear skip from this reference stops
-  // being valid for the tile.  Nothing here changes the orbit itself: the
-  // stage-2 port only records the data stage 3 will consume.
-  // The extended-exponent products cost ~2 frexp/ldexp/log2 per iteration,
-  // which is noticeable at 2^25.  Stage 2 is groundwork for PA, so keep it
-  // opt-in until stage 3 actually consumes the coefficients.
-  const bool track_fpg = getenv ("MANDEX_FPG") != NULL;
-  const f64 dc_log2 = track_fpg && dc_max > 0.0 ? log2 (dc_max) : -INFINITY;
+  // FPG state (RFF MB2ReferenceGenerator::tryUpdateAnBn).  bn = bn*2z_k + 1 is
+  // the first-order derivative dZ/dc; the guard |bn|*dcMax > |z|^2 marks where
+  // a linear skip from this reference stops being valid for the tile.  bn is
+  // always tracked (one extended-exponent complex multiply-add per iteration);
+  // it is cheap and gives both RFF's reference length (the guard stop) and the
+  // Locate-Minibrot offset (-z/bn).  `an` is only needed by PA/MPA and stays
+  // opt-in, since that is the expensive one.
+  const bool track_an = getenv ("MANDEX_FPG") != NULL;
   struct cex an = { 1.0, 0.0, 0 };
   struct cex bn = { 0.0, 0.0, 0 };
   f64 min_z2 = 1.0;
@@ -338,13 +356,15 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
 
       // RFF stops the reference walk at escape (`z0.norm_sqr() < bailoutSqr`).
       // Record it either way; stop the walk only in auto mode so the default
-      // path stays bit-identical.
+      // path stays bit-identical.  A stop shorter than the cap's usefulness
+      // threshold must not end the walk, or the tail of the reference is left
+      // unfilled while ref_len still claims the full length.
       if (iter > 0 && z2 > bailout2)
         {
           if (!o->escape_iter)
             o->escape_iter = iter;
 
-          if (ref_auto)
+          if (ref_auto && iter >= 1024)
             break;
         }
 
@@ -352,21 +372,41 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
         {
           f64 bn_log2 = 0.0;
 
-          if (track_fpg)
+          // bn is only needed until the guard fires: after that the stored
+          // fpg_bn is what Locate Minibrot uses, and a capped reference stops
+          // there anyway.  Keeping it inside the `!fpg_limit` test means a
+          // 2^25 walk does not pay a log2 per iteration for the whole run when
+          // the guard never fires (deep boundary views), but does wherever the
+          // guard does (interior views).
+          if (!o->fpg_limit)
             {
+              // bn_{k+1} = 2 z_k bn_k + 1, with an explicit binary exponent.
               const struct cex bn_next =
                 cex_add_one (cex_mul_complex (bn, 2.0 * zr, 2.0 * zi));
 
               bn_log2 = cex_log2 (bn_next);
 
-              const f64 z2_log2 = z2 > 0.0 ? log2 (z2) : -INFINITY;
+              // Guard stop: |bn| * dcMax > |z|^2.  Record z and bn there for the
+              // Locate-Minibrot offset, and (auto) stop the walk: this is the
+              // reference's own length, RFF's `longestPeriod`.
+              if (bn_log2 + dc_log2 > (z2 > 0.0 ? log2 (z2) : -INFINITY))
+                {
+                  o->fpg_limit = iter;
+                  o->fpg_z_re = zr;
+                  o->fpg_z_im = zi;
+                  o->fpg_bn_re = bn_next.x;
+                  o->fpg_bn_im = bn_next.y;
+                  o->fpg_bn_e = bn_next.e;
 
-              if (!o->fpg_limit && bn_log2 + dc_log2 > z2_log2)
-                o->fpg_limit = iter;
+                  if (ref_auto && iter >= 1024)
+                    break;
+                }
 
-              an = cex_mul_complex (an, 2.0 * zr, 2.0 * zi);
               bn = bn_next;
             }
+
+          if (track_an)
+            an = cex_mul_complex (an, 2.0 * zr, 2.0 * zi);
 
           // record-minima period candidates (RFF tryAppendPeriodCandidate).
           // This is a single comparison per iteration, so it stays on.
@@ -392,7 +432,7 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
                   struct orbit_period *q = &o->periods[o->period_count++];
                   q->iter = iter;
                   q->z2 = z2;
-                  q->an_log2 = track_fpg ? cex_log2 (an) : 0.0;
+                  q->an_log2 = track_an ? cex_log2 (an) : 0.0;
                   q->bn_log2 = bn_log2;
                 }
             }
@@ -406,19 +446,35 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
   if (!o->fpg_limit)
     o->fpg_limit = n;
 
-  // Stage 7: escape-based auto reference length.  The walk stopped at the
-  // escape iteration, so the reference is exactly that long and the renderer
-  // rebases there (RFF's `maxRefIteration = longestPeriod`).  No record-min
-  // snapping: RFF rebases at the termination point, and snapping a boundary
-  // reference one period back is what turned the 2^25 fixture all-inside.
+  // Stage 7: the reference's own length.  RFF's generation loop is
+  // `while (tryUpdateAnBn(...) && z0.norm_sqr() < bailoutSqr)`, so its
+  // `longestPeriod` (the render's rebase point) is the first of the FPG guard
+  // stop and the escape.  We stop the walk there in auto mode (see the loop) and
+  // take the same value as ref_len.  No record-min snapping: RFF rebases at the
+  // termination point, and snapping a boundary reference one period back is what
+  // turned the 2^25 fixture all-inside.
   bool auto_cap = false;
 
-  if (ref_auto && o->escape_iter && o->escape_iter < n)
+  if (ref_auto)
     {
-      auto_cap = true;
-      n = o->escape_iter;
-      o->n = n;
-      o->ref_len = n;
+      u64 L = 0;
+
+      if (o->escape_iter && o->escape_iter < gen_to)
+        L = o->escape_iter;
+
+      if (o->fpg_limit && o->fpg_limit < gen_to
+          && (L == 0 || o->fpg_limit < L))
+        L = o->fpg_limit;
+
+      // Ignore stops short enough to be useless (a tile much larger than the
+      // structure being rendered); the reference is then generated in full.
+      if (L >= 1024)
+        {
+          auto_cap = true;
+          n = L;
+          o->n = n;
+          o->ref_len = n;
+        }
     }
 
   // Stage 6: when generation was capped, snap the rebase point to the last
@@ -446,7 +502,7 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
     fprintf (stderr,
              "reference: generated %llu of %llu, ref_len %llu (%.2f%%),"
              " periods %zu, escape %llu%s\n",
-             (unsigned long long) (auto_cap ? o->escape_iter : gen_to),
+             (unsigned long long) (auto_cap ? n : gen_to),
              (unsigned long long) requested_n,
              (unsigned long long) o->ref_len,
              100.0 * (f64) o->ref_len / (f64) requested_n,
@@ -621,4 +677,26 @@ u64
 orbit_fpg_limit (const struct orbit *o)
 {
   return o ? o->fpg_limit : 0;
+}
+
+
+// RFF MB2Locator::calcCenterOffset: off = -Z_L / bn_L, where Z_L is the
+// reference value at the FPG guard stop and bn_L = dZ_L/dc is the accumulated
+// first-order derivative there (|Z|/|bn| is ~dcMax by the guard, i.e. the
+// minibrot is within about one view).  Returned as an extended-exponent complex
+// because |Z|/|bn| can leave the f64 range.
+bool
+orbit_minibrot_offset (struct orbit *o, f64 *re, f64 *im, i32 *e)
+{
+  if (!o || !o->valid || !o->fpg_limit || !re || !im || !e)
+    return false;
+
+  const struct cex z = cex_norm (o->fpg_z_re, o->fpg_z_im, 0);
+  const struct cex bn = { o->fpg_bn_re, o->fpg_bn_im, o->fpg_bn_e };
+  const struct cex off = cex_div (z, bn);
+
+  *re = -off.x;
+  *im = -off.y;
+  *e = off.e;
+  return isfinite (*re) && isfinite (*im);
 }

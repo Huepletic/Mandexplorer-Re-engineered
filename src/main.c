@@ -1493,9 +1493,18 @@ compute_orbit (void *argument)
   if (orbit_cancelled (NULL))
     return;
 
+  // log2 of the tile's largest |dc| (~0.75 of the view width, which is the
+  // half-diagonal ballpark).  Passed to orbit_generate for the FPG guard in log
+  // space, so deep scenes (whose width underflows f64) still get a guard.
+  const f64 orbit_dc_log2 =
+    s.scene->width <= 0.0 ? -INFINITY
+    : (scene_is_deep (s.scene)
+       ? scene_log2_width (s.scene) + log2 (0.75)
+       : log2 (s.scene->width * 0.75));
+
   if (!orbit_generate (&reference_orbit, s.scene->iter_max,
                        s.scene->c_re, s.scene->c_im, orbit_precision (),
-                       s.scene->width, s.scene->bailout, orbit_flat_allowed,
+                       orbit_dc_log2, s.scene->bailout, orbit_flat_allowed,
                        orbit_cancelled, NULL))
     {
       // A failed flat-mirror allocation must not stall the phase machine.
@@ -1505,7 +1514,7 @@ compute_orbit (void *argument)
 
       if (!orbit_generate (&reference_orbit, s.scene->iter_max,
                            s.scene->c_re, s.scene->c_im, orbit_precision (),
-                           s.scene->width, s.scene->bailout, false,
+                           orbit_dc_log2, s.scene->bailout, false,
                            orbit_cancelled, NULL))
         return;
     }
@@ -3927,6 +3936,72 @@ main (i32 argc, char **argv)
                 s.redraw = true;
                 break;
 
+              // LOCATE MINIBROT: jump the centre to the nearest minibrot using
+              // RFF's first-order offset off = -Z_L / bn_L (MB2Locator), where L
+              // is the FPG guard stop.  Only meaningful when the guard fired
+              // before escape and the offset lands within a couple of view
+              // widths; a boundary view's z/bn is far outside and is rejected.
+              case SDLK_l:
+                {
+                  f64 ore, oim;
+                  i32 oe;
+
+                  if (!reference_orbit.valid || !reference_orbit.fpg_limit)
+                    {
+                      printf ("locate minibrot: no FPG guard stop\n");
+                      break;
+                    }
+
+                  if (reference_orbit.escape_iter
+                      && reference_orbit.fpg_limit > reference_orbit.escape_iter)
+                    {
+                      printf ("locate minibrot: boundary view (guard after"
+                              " escape), skipped\n");
+                      break;
+                    }
+
+                  if (!orbit_minibrot_offset (&reference_orbit, &ore, &oim, &oe))
+                    {
+                      printf ("locate minibrot: offset unavailable\n");
+                      break;
+                    }
+
+                  const f64 off_log2 =
+                    isfinite (ore) && (ore != 0.0 || oim != 0.0)
+                    ? (f64) oe + log2 (hypot (ore, oim)) : -INFINITY;
+
+                  if (off_log2 > scene_log2_width (s.scene) + 2.0)
+                    {
+                      printf ("locate minibrot: offset 2^%.1f is outside the"
+                              " view (2^%.1f), skipped\n",
+                              off_log2, scene_log2_width (s.scene));
+                      break;
+                    }
+
+                  terminate ();
+
+                  mpfr_t off;
+                  mpfr_init2 (off, FLOAT_PREC);
+                  mpfr_set_d (off, ore, MPFR_RNDN);
+                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
+                  mpfr_add (s.scene->c_re, s.scene->c_re, off, MPFR_RNDN);
+                  mpfr_set_d (off, oim, MPFR_RNDN);
+                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
+                  mpfr_add (s.scene->c_im, s.scene->c_im, off, MPFR_RNDN);
+                  mpfr_clear (off);
+
+                  s.pan_x = 0.0;
+                  s.pan_y = 0.0;
+                  s.scale = 1.0;
+                  s.redraw = true;
+
+                  printf ("locate minibrot: offset 2^%.1f (view 2^%.1f),"
+                          " fpg_limit %llu\n",
+                          off_log2, scene_log2_width (s.scene),
+                          (unsigned long long) reference_orbit.fpg_limit);
+                }
+                break;
+
               // BAILOUT+
               case SDLK_INSERT:
                 terminate ();
@@ -5186,6 +5261,10 @@ main (i32 argc, char **argv)
                 write_tl (y++, "  escape at %llu",
                           (unsigned long long) reference_orbit.escape_iter);
 
+              if (reference_orbit.fpg_limit)
+                write_tl (y++, "  FPG guard at %llu",
+                          (unsigned long long) reference_orbit.fpg_limit);
+
               write_tl (y++, "  period candidates: %zu",
                         reference_orbit.period_count);
 
@@ -5281,6 +5360,7 @@ main (i32 argc, char **argv)
           write_ct (y++, "SSAA ; 1/2/4/8");
           write_ct (y++, "Reset viewport ; x");
           write_ct (y++, "Center viewport on mouse ; c");
+          write_ct (y++, "Locate nearest minibrot ; l");
           write_ct (y++, "Mandelbrot formula ; m");
           write_ct (y++, "Omnibrot formula ; o");
           write_ct (y++, "Omnibrot a -/+ ; [ / ]");

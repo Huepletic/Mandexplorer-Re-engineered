@@ -62,6 +62,15 @@ struct orbit
   usize period_cap;
   u64 fpg_limit;
 
+  // FPG state at the guard stop (`fpg_limit`): z there and the accumulated
+  // first-order derivative bn = dZ_L/dc.  RFF's `fpgBn`/`checkpoints.back().z`,
+  // used by Locate Minibrot (-z / bn) and as the reference's own length.
+  f64 fpg_z_re;
+  f64 fpg_z_im;
+  f64 fpg_bn_re;
+  f64 fpg_bn_im;
+  i32 fpg_bn_e;
+
   // First iteration where |z|^2 exceeds bailout^2 (0 = the reference never
   // escapes within n).  RFF's generator stops walking the reference here; it is
   // also the natural reference length for a boundary view (stage 7).
@@ -79,9 +88,15 @@ void orbit_clear (struct orbit *o);
 void orbit_invalidate (struct orbit *o);
 
 bool orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re,
-                     const mpfr_t c_im, mpfr_prec_t prec, f64 dc_max,
+                     const mpfr_t c_im, mpfr_prec_t prec, f64 dc_log2,
                      f64 bailout, bool allow_flat, orbit_cancel_fn cancel,
                      void *cancel_arg);
+
+// First-order offset (extended-exponent complex: mantissa * 2^e per component)
+// from the reference centre to the nearest minibrot, from the FPG guard stop:
+// off = -Z_L / bn_L (RFF MB2Locator::calcCenterOffset).  Returns false if the
+// guard never fired (no meaningful bn) or the reference is invalid.
+bool orbit_minibrot_offset (struct orbit *o, f64 *re, f64 *im, i32 *e);
 
 // Thread-safe: each calling thread owns its own regenerating window.
 bool orbit_at (struct orbit *o, u64 j, f64 *re, f64 *im);

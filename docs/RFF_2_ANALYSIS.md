@@ -350,20 +350,32 @@ refIteration += pa.skip;
    (`63d35048...`, `96ac31...`), генерация deep 16.7M → 4.39M и кадр
    ~4.4 мин → ~2.4 мин. `MANDEX_REF_CAP`+snap остаётся для проверенных сцен
    (deep `ref_len = 263856` — тот же `96ac31...` за 11 с), но opt-in.
+**Сделано (stage 7c): FPG-guard — точная длина reference RFF.**
+У цикла RFF есть второе условие `tryUpdateAnBn(...)`: проход останавливается,
+когда `|bn| * dcMax > |z|^2`, где `bn` — накопленная производная
+`bn_{k+1} = 2 Z_k bn_k + 1`, а `dcMax` — максимальный `|dc|` по тайлу. Значит
+`longestPeriod` (= `maxRefIteration`, точка rebase) = `min(guard, escape)`, а не
+только escape. У нас теперь `bn` трекается всегда (в `cex`), пишутся
+`fpg_limit` и `z`/`bn` в точке guard (`fpg_z_*`, `fpg_bn_*`); `dc_max`
+передаётся в `orbit_generate` как **`dc_log2`**, поэтому guard работает и для
+deep-сцен. `MANDEX_REF_AUTO=1` берёт `ref_len = min(escape_iter, fpg_limit)`
+(стопы <1024 игнорируются) — ровно правило RFF. `an` (нужен только PA/MPA)
+остаётся под `MANDEX_FPG=1`, а `bn` считается только до срабатывания guard.
+Проверено (байт-идентично uncapped): default без изменений; mid guard 2157 >
+escape 2126 → `ref_len = 2126`; deep guard 3384240 < escape 4385977 →
+`96ac31...` за 116 с; 2^25 guard 15908439 < escape 15908838 → `17f4b362...` за
+69 с (было 106 с на escape-капе).
+
+**Locate Minibrot (`l`, stage 7c).** Смещение первого порядка
+`off = -Z_L / bn_L` (RFF `MB2Locator::calcCenterOffset`), где L — точка
+FPG-guard, через `orbit_minibrot_offset()`. Хорошая начальная догадка для
+внутреннего вида (на `default.sce` попадает ровно в 0 — центр периода 2), но
+это **не** полный STMS-локатор: у граничного вида `z/bn` далеко вне вида,
+поэтому клавиша отвергает смещение больше ~4 ширин вида и случай, когда guard
+сработал после escape. Полный STMS (multiple shooting + Newton) отложен.
+
 7. SRPC сжатие.
 8. Опционально оставить BLA 2-го порядка как «локальный» skip поверх MPA.
-
-**Locate Minibrot (пробовали, отложено).** RFF `MB2Locator::calcCenterOffset`
-даёт смещение до ближайшего миниброта как `off = -Z_L / bn`, где `bn` —
-накопленная производная `bn_{k+1} = 2 Z_k bn_k + 1` в конце референса. У нас
-`bn` живёт в `cex` (mantissa+exp), но **две проблемы**: (1) за escape
-`|z|` за несколько шагов уходит в `inf` и `bn` обнуляется — считать надо до
-escape, в record-min точке; (2) главное: период из record-min эвристики ≠
-период миниброта, который RFF берёт из FPG-guard, поэтому `-Z_p/bn_p` со
-«неправильным» p уводит вид далеко (для deep400 offset 2.5e-9 при ширине
-1e-400; для deep `-3e-21` при 1e-31). Чтобы фича заработала, нужен честный
-период FPG (`fpg_limit`/`an`,`bn` в момент guard'а) и, возможно, fixed-point
-headroom как у RFF. Откатили, чтобы не шипить неверный переход.
 
 **Обязательно сохраняем:** MPFR-центр, `orbit_precision()`, SSAA=2, SDL
 display, video pipeline, `--reverse-video`, pixel-identical тесты.

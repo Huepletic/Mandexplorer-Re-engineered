@@ -254,6 +254,33 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   (deep `ref_len = 263856` gives the same `96ac31...` in 11 s), but they are
   opt-in and scene-dependent.
 
+## FPG guard stop: RFF's exact reference length (stage 7c)
+- RFF's loop condition has a second clause, `tryUpdateAnBn(...)`, which stops the
+  reference when `|bn| * dcMax > |z|^2` -- `bn` is the accumulated first-order
+  derivative `bn_{k+1} = 2 z_k bn_k + 1` and `dcMax` is the tile's largest |dc|.
+  Its `longestPeriod` (= `maxRefIteration`, the rebase point) is therefore
+  `min(guard stop, escape)`, not the escape alone.
+- We now track `bn` (extended-exponent complex, always on) and record
+  `orbit->fpg_limit` plus `z` and `bn` at the guard (`fpg_z_*`, `fpg_bn_*`).
+  `dc_max` is passed to `orbit_generate` as **`dc_log2`** (log2), so deep scenes
+  whose width underflows f64 still get a guard. `MANDEX_REF_AUTO=1` now takes
+  `ref_len = min(escape_iter, fpg_limit)` (stops shorter than 1024 are ignored so
+  a huge tile is not capped at nothing), which is RFF's rule exactly.
+- `an` (only needed by PA/MPA) stays behind `MANDEX_FPG=1`, and `bn` is only
+  advanced until the guard fires, so a walk whose guard never fires (deep
+  boundary views) does not pay a log2 per iteration for the whole run.
+- Validation (byte-identical to the uncapped render): `default` unchanged; mid
+  `20261126_002836.sce` guard 2157 > escape 2126 so `ref_len = 2126`;
+  deep `20261126_071203.sce` guard 3384240 < escape 4385977 so
+  `ref_len = 3384240` -> `96ac31...` in 116 s; the 2^25 fixture guard 15908439 <
+  escape 15908838 -> `17f4b362...` in 69 s (was 106 s at the escape cap).
+- Locate Minibrot (`l`): the first-order offset `off = -Z_L / bn_L` (RFF
+  `MB2Locator::calcCenterOffset`) with L the guard stop, via
+  `orbit_minibrot_offset()`. It is a good initial guess for an interior view
+  (on `default.sce` it lands exactly on 0, the period-2 centre) but is not the
+  full STMS locator: a boundary view's z/bn is far outside, so the key rejects an
+  offset larger than ~4 view widths and, when the guard fired after escape.
+
 ## Iteration ceiling
 - `MAX_ITER_MAX` is **33554432** (2^25, was 2^24). It is a hard clamp in
   `apply_iter_max()`, the adaptive controller and the reverse-video generator;

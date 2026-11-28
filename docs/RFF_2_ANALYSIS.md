@@ -336,6 +336,18 @@ refIteration += pa.skip;
 7. SRPC сжатие.
 8. Опционально оставить BLA 2-го порядка как «локальный» skip поверх MPA.
 
+**Locate Minibrot (пробовали, отложено).** RFF `MB2Locator::calcCenterOffset`
+даёт смещение до ближайшего миниброта как `off = -Z_L / bn`, где `bn` —
+накопленная производная `bn_{k+1} = 2 Z_k bn_k + 1` в конце референса. У нас
+`bn` живёт в `cex` (mantissa+exp), но **две проблемы**: (1) за escape
+`|z|` за несколько шагов уходит в `inf` и `bn` обнуляется — считать надо до
+escape, в record-min точке; (2) главное: период из record-min эвристики ≠
+период миниброта, который RFF берёт из FPG-guard, поэтому `-Z_p/bn_p` со
+«неправильным» p уводит вид далеко (для deep400 offset 2.5e-9 при ширине
+1e-400; для deep `-3e-21` при 1e-31). Чтобы фича заработала, нужен честный
+период FPG (`fpg_limit`/`an`,`bn` в момент guard'а) и, возможно, fixed-point
+headroom как у RFF. Откатили, чтобы не шипить неверный переход.
+
 **Обязательно сохраняем:** MPFR-центр, `orbit_precision()`, SSAA=2, SDL
 display, video pipeline, `--reverse-video`, pixel-identical тесты.
 

@@ -5039,6 +5039,36 @@ main (i32 argc, char **argv)
           write_tl (y++, "Iterations: %ld", s.scene->iter_max);
           write_tl (y++, "Iterations per Color: %ld", s.scene->iter_per_color);
 
+          if (reference_orbit.valid)
+            {
+              const u64 rl = reference_orbit.ref_len;
+              const u64 imax = (u64) s.scene->iter_max;
+
+              write_tl (y++, "Reference: %llu of %llu (%s)",
+                        (unsigned long long) rl, (unsigned long long) imax,
+                        rl < imax ? "capped" : "full");
+
+              if (reference_orbit.escape_iter)
+                write_tl (y++, "  escape at %llu",
+                          (unsigned long long) reference_orbit.escape_iter);
+
+              write_tl (y++, "  period candidates: %zu",
+                        reference_orbit.period_count);
+
+              if (reference_orbit.period_count)
+                write_tl (y++, "  longest period: %llu",
+                          (unsigned long long)
+                          reference_orbit.periods[reference_orbit.period_count - 1].iter);
+
+              if (bla_table.valid)
+                write_tl (y++, "BLA: %d levels, %d entries",
+                          bla_table.levels, bla_table.entries);
+
+              if (mpa_table.valid)
+                write_tl (y++, "MPA: %zu levels, %zu entries",
+                          mpa_table.levels, mpa_table.table_len);
+            }
+
           write_tl (y++, "Adaptive iterations: %s", auto_state_name (auto_state));
           write_tl (y++, "  sensitivity: %.2f%%, frame: %lums",
                     auto_sensitivity * 100.0, (unsigned long)auto_render_ms);

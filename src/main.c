@@ -5265,6 +5265,10 @@ main (i32 argc, char **argv)
                 write_tl (y++, "  FPG guard at %llu",
                           (unsigned long long) reference_orbit.fpg_limit);
 
+              if (reference_orbit.period_zero)
+                write_tl (y++, "  periodic return at %llu",
+                          (unsigned long long) reference_orbit.period_zero);
+
               write_tl (y++, "  period candidates: %zu",
                         reference_orbit.period_count);
 

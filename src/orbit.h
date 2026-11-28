@@ -76,6 +76,12 @@ struct orbit
   // also the natural reference length for a boundary view (stage 7).
   u64 escape_iter;
 
+  // First genuine return to the critical point: the critical orbit passes
+  // through 0 for a minibrot centre, so this iteration p has Z[p] = 0 (within
+  // the view scale) and the reference is periodic with period p.  Rebasing at p
+  // is exact; generation can stop there instead of walking iter_max.
+  u64 period_zero;
+
   // Debug: highest reference index read through orbit_at since generation.
   u64 max_read;
 };

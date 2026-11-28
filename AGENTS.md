@@ -281,6 +281,28 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   full STMS locator: a boundary view's z/bn is far outside, so the key rejects an
   offset larger than ~4 view widths and, when the guard fired after escape.
 
+## True period detection (stage 7-period)
+- A minibrot centre is exactly where the critical orbit is periodic: `Z_0 = 0`
+  and `Z_p = 0` again for the minibrot's period `p`. Rebasing at such a `p` is
+  exact (`Z_{p+k} = Z_k`), so the reference can stop there instead of walking
+  `iter_max` -- the "safe automatic rule" that stage 6 left open.
+- `orbit_generate()` tests this only at record minima (`O(log N)` times, and
+  where the return is) and only under `MANDEX_REF_AUTO`: if
+  `|Z_k|^2 == 0` or `0.5*log2(|Z_k|^2) < dc_log2 - 8` (`Z_k` far below the view
+  scale), it records `orbit->period_zero = k` and stops. `MANDEX_REF_AUTO=1`
+  then takes `ref_len = period_zero` even when tiny (the 1024 floor that
+  protects the other stops does not apply -- a period of 3 is still exact).
+- Validation: none of the boundary fixtures has a genuine return (`default`,
+  mid, deep, 2^25 all report `zero 0`), so their regressions are unchanged. On a
+  constructed period-3 centre (`-1.7548776662466927600495...`, width 1e-20) the
+  walk stops at 3 of 5000; a centred width-0.5 view renders byte-identically
+  (`0814cf2f...`, 249 colours) with `ref_len = 3` and with `ref_len = 5000`,
+  confirming the rebase is exact.
+- Caveat: this bounds *generation*, not the pixel loop. A uniform
+  minibrot-centre view still runs `iter_max` iterations per pixel; skipping over
+  a period needs MPA (which is off for deep scenes), so this is a scalability
+  fix for generation, not the render-time trillions wall on its own.
+
 ## Iteration ceiling
 - `MAX_ITER_MAX` is **33554432** (2^25, was 2^24). It is a hard clamp in
   `apply_iter_max()`, the adaptive controller and the reverse-video generator;

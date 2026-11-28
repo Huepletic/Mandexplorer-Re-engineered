@@ -127,6 +127,7 @@ orbit_release_buffers (struct orbit *o)
   o->fpg_bn_re = 0.0;
   o->fpg_bn_im = 0.0;
   o->fpg_bn_e = 0;
+  o->period_zero = 0;
 
   free (o->flat_re);
   free (o->flat_im);
@@ -414,6 +415,18 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
             {
               min_z2 = z2;
 
+              // A genuine periodic return: the critical orbit passes through 0
+              // for a minibrot centre, so Z[p] is far below the view scale.
+              // Rebasing at p is then exact (Z[p + k] = Z[k]).  Tested only at
+              // record minima (O(log N) times), which is where the return is.
+              if (ref_auto && !o->period_zero
+                  && (z2 == 0.0
+                      || 0.5 * log2 (z2) < dc_log2 - 8.0))
+                {
+                  o->period_zero = iter;
+                  break;
+                }
+
               if (o->period_count == o->period_cap)
                 {
                   const usize cap = o->period_cap ? o->period_cap * 2 : 64;
@@ -468,7 +481,15 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
 
       // Ignore stops short enough to be useless (a tile much larger than the
       // structure being rendered); the reference is then generated in full.
-      if (L >= 1024)
+      // A genuine periodic return is exempt: the minibrot's period can be tiny
+      // and rebasing at it is still exact (stage 7-period).
+      if (L < 1024)
+        L = 0;
+
+      if (o->period_zero >= 2 && (L == 0 || o->period_zero < L))
+        L = o->period_zero;
+
+      if (L)
         {
           auto_cap = true;
           n = L;
@@ -501,12 +522,14 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
   if (getenv ("MANDEX_REF_STATS"))
     fprintf (stderr,
              "reference: generated %llu of %llu, ref_len %llu (%.2f%%),"
-             " periods %zu, escape %llu%s\n",
+             " periods %zu, escape %llu, guard %llu, zero %llu%s\n",
              (unsigned long long) (auto_cap ? n : gen_to),
              (unsigned long long) requested_n,
              (unsigned long long) o->ref_len,
              100.0 * (f64) o->ref_len / (f64) requested_n,
              o->period_count, (unsigned long long) o->escape_iter,
+             (unsigned long long) o->fpg_limit,
+             (unsigned long long) o->period_zero,
              auto_cap ? " [auto]" : "");
 
   const char *periods_env = getenv ("MANDEX_DUMP_PERIODS");

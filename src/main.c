@@ -332,6 +332,9 @@ struct view_state
   f64 c_re;
   f64 c_im;
   f64 width;
+  // Actual recorded width is `width * 2^width_exp`, so a video can keep
+  // zooming past the f64 range (stage 5b).  Shallow views keep exp == 0.
+  i32 width_exp;
 
   u64 iter_max;
   u64 recorded_iter_max;
@@ -375,6 +378,7 @@ view_state_copy (struct view_state *dst, const struct view_state *src)
   dst->c_re = src->c_re;
   dst->c_im = src->c_im;
   dst->width = src->width;
+  dst->width_exp = src->width_exp;
 
   dst->iter_max = src->iter_max;
   dst->recorded_iter_max = src->recorded_iter_max;
@@ -422,6 +426,36 @@ view_offset_px (const struct view_state *v, const struct view_state *kv,
   *dy = mpfr_get_d (t, MPFR_RNDN);
 
   mpfr_clear (t);
+}
+
+
+// The exact centre the renderer uses for the *pending* view: the MPFR scene
+// centre plus the uncommitted pan, converted from pixels with the real view
+// width.  Shallow views keep the exact legacy expression (recorded shallow
+// videos must not change); deep views (width * 2^width_exp) would otherwise
+// pan by the bare mantissa, which is off by 2^width_exp.
+static void
+effective_center (const struct scene *scene, f64 pan_x, f64 pan_y, i32 w,
+                  mpfr_ptr re, mpfr_ptr im)
+{
+  if (!scene_is_deep (scene))
+    {
+      mpfr_add_d (re, scene->c_re, pan_x * scene->width / (f64) w, MPFR_RNDN);
+      mpfr_sub_d (im, scene->c_im, pan_y * scene->width / (f64) w, MPFR_RNDN);
+      return;
+    }
+
+  mpfr_t wm, off;
+  mpfr_inits2 (FLOAT_PREC, wm, off, (mpfr_ptr) NULL);
+
+  scene_width_mpfr (scene, wm);
+
+  mpfr_mul_d (off, wm, pan_x / (f64) w, MPFR_RNDN);
+  mpfr_add (re, scene->c_re, off, MPFR_RNDN);
+  mpfr_mul_d (off, wm, -pan_y / (f64) w, MPFR_RNDN);
+  mpfr_add (im, scene->c_im, off, MPFR_RNDN);
+
+  mpfr_clears (wm, off, (mpfr_ptr) NULL);
 }
 
 
@@ -574,7 +608,7 @@ start_render_phase (void)
             {
               const struct view_state *v = &recorded_views[i];
 
-              fprintf (f, "%zu %.17e ", i, v->width);
+              fprintf (f, "%zu %.17e 2^%d ", i, v->width, v->width_exp);
               mpfr_out_str (f, 10, 0, v->c_re_hi, MPFR_RNDN);
               fputc (' ', f);
               mpfr_out_str (f, 10, 0, v->c_im_hi, MPFR_RNDN);
@@ -693,12 +727,23 @@ generate_reverse_views (const char *start_path, const struct scene *target,
   mpfr_sub (d_re, target->c_re, start->c_re, MPFR_RNDN);
   mpfr_sub (d_im, target->c_im, start->c_im, MPFR_RNDN);
 
+  // Stage 5b: a trajectory with a deep endpoint keeps the width as
+  // `mantissa * 2^exp` and interpolates in log2, so it can zoom past the f64
+  // range.  A shallow-to-shallow trajectory keeps the exact legacy f64 path.
+  const bool ext = scene_is_deep (start) || scene_is_deep (target);
   const f64 w0 = start->width;
-  const f64 w1 = target->width;
-  const f64 w_shallow = fmax (w0, w1);
-  const f64 w_deep = fmin (w0, w1);
-  const f64 depth_max = (w_deep > 0.0 && w_shallow > w_deep)
-                        ? log2 (w_shallow / w_deep) : 0.0;
+  const f64 lw0 = scene_log2_width (start);
+  const f64 lw1 = scene_log2_width (target);
+  const f64 lw_shallow = fmax (lw0, lw1);
+
+  // The legacy shallow formula is kept verbatim so shallow trajectories (and
+  // their iter_max schedule) stay bit-identical.
+  const f64 w_shallow = fmax (w0, target->width);
+  const f64 w_deep = fmin (w0, target->width);
+  const f64 depth_max = ext
+    ? fabs (lw1 - lw0)
+    : ((w_deep > 0.0 && w_shallow > w_deep)
+       ? log2 (w_shallow / w_deep) : 0.0);
 
   const u64 n_deep = fmax (start->iter_max, target->iter_max);
   const u64 n_floor = fmax ((u64) 4096, target->iter_per_color * 16);
@@ -711,22 +756,57 @@ generate_reverse_views (const char *start_path, const struct scene *target,
       const f64 u = (f64) i / (f64) (frames - 1);
       const f64 tv = dir_out ? 1.0 - u : u;   // 0 = start, 1 = target
 
-      const f64 w = w0 * pow (w1 / w0, tv);
-      const f64 scale = w / w0;              // keeps the target anchored
+      f64 w;
+      f64 lw = 0.0;
 
-      mpfr_mul_d (t, d_re, scale, MPFR_RNDN);
-      mpfr_sub (cr, target->c_re, t, MPFR_RNDN);
-      mpfr_mul_d (t, d_im, scale, MPFR_RNDN);
-      mpfr_sub (ci, target->c_im, t, MPFR_RNDN);
+      if (ext)
+        {
+          lw = lw0 + tv * (lw1 - lw0);
+
+          // scale = w / w0 in extended form, so the centre correction does not
+          // underflow to zero at depth (it is still a sizeable fraction of the
+          // local view width).
+          f64 sm;
+          i32 se;
+          scene_width_from_log2 (lw - lw0, &sm, &se);
+
+          mpfr_mul_d (t, d_re, sm, MPFR_RNDN);
+          mpfr_mul_2si (t, t, (long) se, MPFR_RNDN);
+          mpfr_sub (cr, target->c_re, t, MPFR_RNDN);
+          mpfr_mul_d (t, d_im, sm, MPFR_RNDN);
+          mpfr_mul_2si (t, t, (long) se, MPFR_RNDN);
+          mpfr_sub (ci, target->c_im, t, MPFR_RNDN);
+
+          w = 0.0;
+        }
+      else
+        {
+          w = w0 * pow (target->width / w0, tv);
+          lw = log2 (w);
+          const f64 scale = w / w0;            // keeps the target anchored
+
+          mpfr_mul_d (t, d_re, scale, MPFR_RNDN);
+          mpfr_sub (cr, target->c_re, t, MPFR_RNDN);
+          mpfr_mul_d (t, d_im, scale, MPFR_RNDN);
+          mpfr_sub (ci, target->c_im, t, MPFR_RNDN);
+        }
 
       struct view_state *v = &recorded_views[recorded_count++];
       view_state_init (v);
       view_state_set_center (v, cr, ci);
-      v->width = w;
+
+      if (ext)
+        scene_width_from_log2 (lw, &v->width, &v->width_exp);
+      else
+        {
+          v->width = w;
+          v->width_exp = 0;
+        }
 
       // Iterations grow with log-depth: 17M only where the view is deep.
-      f64 frac = depth_max > 0.0
-                 ? log2 (w_shallow / w) / depth_max : 1.0;
+      f64 frac = ext
+        ? (depth_max > 0.0 ? (lw_shallow - lw) / depth_max : 1.0)
+        : (depth_max > 0.0 ? log2 (w_shallow / w) / depth_max : 1.0);
       if (frac < 0.0) frac = 0.0;
       if (frac > 1.0) frac = 1.0;
 
@@ -735,38 +815,43 @@ generate_reverse_views (const char *start_path, const struct scene *target,
       if (n < n_floor) n = n_floor;
       if (n > MAX_ITER_MAX) n = MAX_ITER_MAX;
 
-      // Safety net: raise the schedule if pixels still move at that N.
-      const u64 saved_deadline = probe_deadline_ms;
-      const u64 saved_min_samples = probe_min_samples;
-      probe_deadline_ms = 1000;
-      probe_min_samples = VIDEO_FIT_PROBE_MIN_SAMP;
-      probe_iter_per_color = target->iter_per_color;
-      probe_center_re = v->c_re;
-      probe_center_im = v->c_im;
-      probe_width = w;
-      probe_bailout2 = target->bailout * target->bailout;
-      probe_omni_a = s.omni_a;
-      probe_screen_w = s.w;
-      probe_screen_h = s.h;
-      probe_formula = s.formula;
-
-      for (int attempt = 0; attempt < 3 && n < n_deep_c; ++attempt)
+      // Safety net: raise the schedule if pixels still move at that N.  The
+      // probe walks f64, so it is skipped once the frame is deep (the log-depth
+      // schedule above is already at full N there).
+      if (v->width_exp == 0)
         {
-          probe_iter = n;
-          probe_changed = 0;
-          probe_total = 0;
-          atomic_store (&probe_done, false);
-          probe_job (NULL);
+          const u64 saved_deadline = probe_deadline_ms;
+          const u64 saved_min_samples = probe_min_samples;
+          probe_deadline_ms = 1000;
+          probe_min_samples = VIDEO_FIT_PROBE_MIN_SAMP;
+          probe_iter_per_color = target->iter_per_color;
+          probe_center_re = v->c_re;
+          probe_center_im = v->c_im;
+          probe_width = w;
+          probe_bailout2 = target->bailout * target->bailout;
+          probe_omni_a = s.omni_a;
+          probe_screen_w = s.w;
+          probe_screen_h = s.h;
+          probe_formula = s.formula;
 
-          if (probe_total < probe_min_samples) break;
-          if ((f64) probe_changed / (f64) probe_total
-              < VIDEO_FIT_SENS_LO) break;
+          for (int attempt = 0; attempt < 3 && n < n_deep_c; ++attempt)
+            {
+              probe_iter = n;
+              probe_changed = 0;
+              probe_total = 0;
+              atomic_store (&probe_done, false);
+              probe_job (NULL);
 
-          n = fmin ((u64) MAX_ITER_MAX, n * 2);
+              if (probe_total < probe_min_samples) break;
+              if ((f64) probe_changed / (f64) probe_total
+                  < VIDEO_FIT_SENS_LO) break;
+
+              n = fmin ((u64) MAX_ITER_MAX, n * 2);
+            }
+
+          probe_deadline_ms = saved_deadline;
+          probe_min_samples = saved_min_samples;
         }
-
-      probe_deadline_ms = saved_deadline;
-      probe_min_samples = saved_min_samples;
 
       v->iter_max = n;
       v->recorded_iter_max = n;
@@ -784,11 +869,12 @@ generate_reverse_views (const char *start_path, const struct scene *target,
   mpfr_clears (d_re, d_im, cr, ci, t, (mpfr_ptr) NULL);
   scene_destroy (start);
 
-  printf ("Generated %zu reverse views (%s): width %.3e -> %.3e, "
+  printf ("Generated %zu reverse views (%s): width 2^%.2f -> 2^%.2f, "
           "iterations %lu -> %lu\n",
           recorded_count, dir_out ? "zoom out" : "zoom in",
-          recorded_views[0].width,
-          recorded_views[recorded_count - 1].width,
+          (f64) recorded_views[0].width_exp + log2 (recorded_views[0].width),
+          (f64) recorded_views[recorded_count - 1].width_exp
+            + log2 (recorded_views[recorded_count - 1].width),
           (unsigned long) recorded_views[0].iter_max,
           (unsigned long) recorded_views[recorded_count - 1].iter_max);
 
@@ -799,6 +885,11 @@ generate_reverse_views (const char *start_path, const struct scene *target,
 static bool
 can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
 {
+  // The keyframe warp is an f64 SDL texture transform, which cannot express the
+  // extended width of a deep view; deep frames always get a full render.
+  if (kv->width_exp != 0 || v->width_exp != 0)
+    return false;
+
   if (kv->formula != v->formula) return false;
   if (kv->recorded_iter_max != v->recorded_iter_max) return false;
   if (kv->iter_per_color != v->iter_per_color) return false;
@@ -4214,14 +4305,22 @@ main (i32 argc, char **argv)
           mpfr_inits2 (FLOAT_PREC, eff_re, eff_im, (mpfr_ptr) NULL);
 
           // Capture the exact centre the renderer uses (the MPFR scene centre
-          // plus the uncommitted pan).  s.center_re is only a double snapshot
-          // and quantises the zoom target once the view is deeper than an ulp.
-          mpfr_add_d (eff_re, s.scene->c_re,
-                      s.pan_x * s.scene->width / (f64) s.w, MPFR_RNDN);
-          mpfr_sub_d (eff_im, s.scene->c_im,
-                      s.pan_y * s.scene->width / (f64) s.w, MPFR_RNDN);
+          // plus the uncommitted pan).  Uses the real view width, so a deep
+          // view pans by 2^width_exp more than the bare mantissa would.
+          effective_center (s.scene, s.pan_x, s.pan_y, s.w, eff_re, eff_im);
 
-          const f64 width = s.scene->width / (s.scale == 0.0 ? 1.0 : s.scale);
+          // Pending view width (scene width scaled by the uncommitted zoom),
+          // as mantissa * 2^exp so it can go past the f64 range.
+          f64 width = s.scene->width;
+          i32 width_exp = s.scene->width_exp;
+
+          if (scene_is_deep (s.scene)
+              || (s.scale > 1.0 && width > 0.0 && width / s.scale < 1e-300))
+            scene_width_from_log2 (scene_log2_width (s.scene)
+                                   - log2 (s.scale == 0.0 ? 1.0 : s.scale),
+                                   &width, &width_exp);
+          else
+            width = s.scene->width / (s.scale == 0.0 ? 1.0 : s.scale);
 
           // A view is a duplicate only when it moved by less than a
           // thousandth of a pixel.  The old fixed 1e-12 tolerance was
@@ -4238,7 +4337,22 @@ main (i32 argc, char **argv)
 
               mpfr_t d, tol;
               mpfr_inits2 (FLOAT_PREC, d, tol, (mpfr_ptr) NULL);
-              mpfr_set_d (tol, view_tol, MPFR_RNDN);
+
+              // Deep views need the real width for the tolerance; the bare
+              // mantissa would compare a 1e-400 view against 1e-6 and report
+              // every deep frame as a duplicate.
+              if (width_exp != 0 || last->width_exp != 0)
+                {
+                  mpfr_t wm;
+                  mpfr_init2 (wm, FLOAT_PREC);
+                  mpfr_set_d (wm, width, MPFR_RNDN);
+                  if (width_exp)
+                    mpfr_mul_2si (wm, wm, (long) width_exp, MPFR_RNDN);
+                  mpfr_mul_d (tol, wm, 1e-3 / (f64) s.w, MPFR_RNDN);
+                  mpfr_clear (wm);
+                }
+              else
+                mpfr_set_d (tol, view_tol, MPFR_RNDN);
 
               mpfr_sub (d, last->c_re_hi, eff_re, MPFR_RNDN);
               const bool same_re = mpfr_cmpabs (d, tol) <= 0;
@@ -4248,11 +4362,21 @@ main (i32 argc, char **argv)
 
               mpfr_clears (d, tol, (mpfr_ptr) NULL);
 
+              bool same_w;
+
+              if (width_exp != 0 || last->width_exp != 0)
+                {
+                  const f64 lw = (f64) width_exp + log2 (width);
+                  const f64 lwl = (f64) last->width_exp + log2 (last->width);
+                  same_w = fabs (lw - lwl) <= (1e-3 / (f64) s.w) / F64_LN2;
+                }
+              else
+                same_w = fabs (last->width - width) <= view_tol;
+
               if (last->iter_max == s.scene->iter_max
                   && last->ss == s.ss
                   && last->formula == s.formula
-                  && same_re && same_im
-                  && fabs (last->width - width) <= view_tol)
+                  && same_re && same_im && same_w)
                 dup = true;
             }
 
@@ -4292,6 +4416,7 @@ main (i32 argc, char **argv)
                   v->c_re = mpfr_get_d (eff_re, MPFR_RNDN);
                   v->c_im = mpfr_get_d (eff_im, MPFR_RNDN);
                   v->width = width;
+                  v->width_exp = width_exp;
 
                   v->iter_max = s.scene->iter_max;
                   v->iter_per_color = s.scene->iter_per_color;
@@ -4356,7 +4481,7 @@ main (i32 argc, char **argv)
               s.scene->iter_per_color = v->iter_per_color;
               s.scene->bailout = v->bailout;
               s.scene->width = v->width;
-              s.scene->width_exp = 0;
+              s.scene->width_exp = v->width_exp;
 
               mpfr_set (s.scene->c_re, v->c_re_hi, MPFR_RNDN);
               mpfr_set (s.scene->c_im, v->c_im_hi, MPFR_RNDN);
@@ -4418,10 +4543,19 @@ main (i32 argc, char **argv)
               if (vibe)
                 canvas_frozen = true;
 
-              mpfr_add_d (s.scene->c_re, s.scene->c_re, s.pan_x * s.scene->width / s.w, MPFR_RNDN);
-              mpfr_sub_d (s.scene->c_im, s.scene->c_im, s.pan_y * s.scene->width / s.w, MPFR_RNDN);
+              if (scene_is_deep (s.scene))
+                effective_center (s.scene, s.pan_x, s.pan_y, s.w,
+                                  s.scene->c_re, s.scene->c_im);
+              else
+                {
+                  mpfr_add_d (s.scene->c_re, s.scene->c_re, s.pan_x * s.scene->width / s.w, MPFR_RNDN);
+                  mpfr_sub_d (s.scene->c_im, s.scene->c_im, s.pan_y * s.scene->width / s.w, MPFR_RNDN);
+                }
 
               s.scene->width /= s.scale;
+              // A shallow view that zoomed past the f64 range (or a deep one
+              // whose mantissa left [0.5,1)) is folded back into mantissa*2^exp.
+              scene_renormalise_width (s.scene);
 
               s.pan_x = 0.0L;
               s.pan_y = 0.0L;

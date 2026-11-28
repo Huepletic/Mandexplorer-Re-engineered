@@ -84,6 +84,16 @@ scene_load_width (FILE *f, struct scene *scene)
 }
 
 
+void
+scene_width_mpfr (const struct scene *scene, mpfr_t out)
+{
+  mpfr_set_d (out, scene->width, MPFR_RNDN);
+
+  if (scene->width_exp)
+    mpfr_mul_2si (out, out, (long) scene->width_exp, MPFR_RNDN);
+}
+
+
 struct scene *
 scene_create (void)
 {

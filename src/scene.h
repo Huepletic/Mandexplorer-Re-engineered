@@ -59,12 +59,52 @@ scene_log2_width (const struct scene *scene)
 }
 
 
+// The actual view width (width * 2^width_exp) as an exact MPFR value, for the
+// pixel -> world conversions (pan) that need the real magnitude at depth.
+void scene_width_mpfr (const struct scene *scene, mpfr_t out);
+
+
 // A deep scene stores its width as mantissa * 2^exp with exp != 0; shallow
 // scenes (the whole f64 range) keep exp == 0 and the legacy f64 width.
 static inline bool
 scene_is_deep (const struct scene *scene)
 {
   return scene->width_exp != 0;
+}
+
+
+// Split a log2 width into the normalised representation: mantissa in
+// [0.5, 1), exponent i32.  Used when a shallow view zooms past the f64 range
+// and when a deep view is rescaled/renormalised.
+static inline void
+scene_width_from_log2 (f64 lw, f64 *mant, i32 *exp)
+{
+  const i32 il = (i32) floor (lw);
+  const f64 m0 = exp2 (lw - (f64) il);   // [1, 2)
+
+  *mant = m0 * 0.5;
+  *exp = il + 1;
+}
+
+
+// Renormalise the stored width after it was modified in place.  Shallow widths
+// still inside the f64 normal range are left exactly as they are (so the legacy
+// path stays bit-identical); a width that left the range, or an already-deep
+// one, is folded back into `mantissa * 2^exp`.
+static inline void
+scene_renormalise_width (struct scene *scene)
+{
+  if (scene->width == 0.0)
+    {
+      scene->width_exp = 0;
+      return;
+    }
+
+  if (scene->width_exp == 0 && scene->width > 1e-300 && scene->width < 1e300)
+    return;
+
+  scene_width_from_log2 (scene_log2_width (scene), &scene->width,
+                         &scene->width_exp);
 }
 
 

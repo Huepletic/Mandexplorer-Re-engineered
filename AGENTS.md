@@ -167,10 +167,23 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
 - Headless single-frame render: `MANDEX_DUMP_ONCE=1` (with `MANDEX_DUMP=dir/`)
   writes the first completed interactive frame and exits, without the video
   pipeline. Used to test deep scenes under `SDL_VIDEODRIVER=dummy`.
-- Not yet extended: recording, `--reverse-video` and interactive pan/zoom still
-  treat `width` as f64 (`struct view_state` keeps an f64 width), so deep scenes
-  should be rendered from a loaded `.sce`, not navigated or turned into a
-  video.
+- Stage 5b (video / recording at depth): `struct view_state` and the reverse-video
+  generator now carry the width as `mantissa * 2^width_exp` too (`i32
+  width_exp`), interpolate the width trajectory in log2 and fold the result
+  back into the normalised pair.  A shallow-to-shallow trajectory keeps the
+  exact legacy f64 path (byte-identical), while a trajectory with a deep
+  endpoint crosses the f64 range.  The uncommitted pan is applied through
+  `effective_center()` (real width; the bare mantissa would pan by 2^width_exp
+  too little), and the interactive commit renormalises the width with
+  `scene_renormalise_width()` so a shallow view zooming past 1e-300 becomes a
+  deep scene (`scene_width_from_log2()` in `scene.h`).  Keyframe reuse is
+  disabled for deep frames (the warp is an f64
+  SDL texture transform and cannot express the extended width).  Duplicate
+  detection compares deep views in log2 with a relative pixel tolerance.
+  Validated: `default`/`mid`/deep-16.7M/2^25 regressions unchanged; a shallow
+  trajectory `default -> 20261126_002836` is byte-identical to the pre-5b
+  binary; `--from default.sce --dir in` to `deep400.sce` produces width
+  `2^3 -> 2^-1328` with the centre converging to the target.
 
 ## Reference rebasing (stage 6)
 - The reference no longer has to span all `iter_max`. `struct orbit` carries

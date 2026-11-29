@@ -5,7 +5,12 @@
 #include <unistd.h>
 
 #include <SDL2/SDL.h>
+#ifndef __ANDROID__
 #include <SDL2/SDL_ttf.h>
+#else
+#include <SDL2/SDL_system.h>
+#include "android_ui.h"
+#endif
 #include <mpfr.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -55,9 +60,23 @@
 
 #define KEYFRAME_MAX_MAG       1.5
 
+// Largest zoom a keyframe warp may cover before a new full render.  An offline
+// reverse video can raise it (MANDEX_KEYFRAME_MAG) so one render serves many
+// output frames; the texture warp softens by up to this factor.
+static f64 keyframe_max_mag = KEYFRAME_MAX_MAG;
+
 // Number of video frames served by one full keyframe render.  Overridable
 // for A/B measurement through MANDEX_DIFF_REUSE.
 static i32 keyframe_max_reuse = 10;
+
+// Overlay toggles (also driven by the Android touch UI).
+static bool ui_info = false;
+static bool ui_help = false;
+
+// Reverse-video settings (shared with the action dispatcher).
+static const char *reverse_start_path = NULL;
+static bool reverse_dir_out = true;
+static usize reverse_frames = 900;
 
 // Adaptive iteration control.
 //
@@ -123,7 +142,9 @@ static struct
   SDL_Texture *texture_canvas;
   SDL_Texture *texture_helper;
 
+#ifndef __ANDROID__
   TTF_Font *font;
+#endif
 
   bool running;
 
@@ -918,7 +939,7 @@ can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
   if (cx < 0 || (f64)s.w * S + cx > (f64)s.w - 1) return false;
   if (cy < 0 || (f64)s.h * S + cy > (f64)s.h - 1) return false;
 
-  if (S < 1.0 / KEYFRAME_MAX_MAG) return false;
+  if (S < 1.0 / keyframe_max_mag) return false;
 
   if (render_index - keyframe_render_index >= (usize) keyframe_max_reuse) return false;
 
@@ -2946,6 +2967,10 @@ write_text (i32 x, i32 y, u8 r, u8 g, u8 b, const char *format, ...)
 
   va_end (va);
 
+#ifdef __ANDROID__
+  /* Embedded bitmap font: no SDL2_ttf / FreeType on Android. */
+  android_ui_text (s.renderer, x, y, r, g, b, buffer);
+#else
   SDL_Color color = { .r = r, .g = g, .b = b, .a = 0xFF };
 
   SDL_Surface *surface = TTF_RenderText_Blended (s.font, buffer, color);
@@ -2984,6 +3009,7 @@ write_text (i32 x, i32 y, u8 r, u8 g, u8 b, const char *format, ...)
 
   SDL_FreeSurface (surface);
   SDL_DestroyTexture (texture);
+#endif
 }
 
 
@@ -3043,6 +3069,496 @@ struct opt_f64
 };
 
 
+
+#ifdef __ANDROID__
+
+// Touch gestures only change the display transform; the in-flight render is
+// stopped once the gesture ends, not on every motion event.
+static void
+android_pan (f64 dx, f64 dy)
+{
+  s.pan_x -= dx / s.scale;
+  s.pan_y -= dy / s.scale;
+  s.redraw = true;
+}
+
+static void
+android_zoom (f64 factor, f64 ax, f64 ay)
+{
+  const f64 sx = ax - s.w / 2.0;
+  const f64 sy = ay - s.h / 2.0;
+
+  const f64 world_x = (sx / s.scale) + s.pan_x;
+  const f64 world_y = (sy / s.scale) + s.pan_y;
+
+  s.scale *= factor;
+
+  s.pan_x = world_x - (sx / s.scale);
+  s.pan_y = world_y - (sy / s.scale);
+
+  s.redraw = true;
+}
+
+static void
+android_gesture_end (void)
+{
+  terminate ();
+  s.redraw = true;
+}
+
+#endif
+
+
+// Dispatch a keyboard action or the equivalent touch-UI button.
+static void
+handle_action (int key)
+{
+            switch (key)
+              {
+              case SDLK_ESCAPE:
+                terminate ();
+                break;
+
+              case SDLK_LALT:
+              case SDLK_RALT:
+                ui_info = !ui_info;
+                break;
+
+              case SDLK_F1:
+              case SDLK_h:
+                ui_help = !ui_help;
+                break;
+
+              case SDLK_v:
+                vibe = !vibe;
+                if (!vibe)
+                  {
+                    canvas_frozen = false;
+                    vibe_rendering = false;
+                  }
+                printf ("Vibe zoom: %s\n", vibe ? "on" : "off");
+
+                if (vibe)
+                  {
+                    // Disable SSAA in vibe mode for speed.
+                    s.ss_prev = s.ss;
+                    s.ss = 1;
+                  }
+                else if (s.ss_prev > 0)
+                  {
+                    s.ss = s.ss_prev;
+                  }
+
+                s.redraw = true;
+                break;
+
+              // ADAPTIVE ITERATIONS
+              case SDLK_i:
+                auto_iter = !auto_iter;
+                auto_state = auto_iter ? AUTO_HOLD : AUTO_OFF;
+                printf ("Adaptive iterations: %s\n", auto_iter ? "on" : "off");
+                s.redraw = true;
+                break;
+
+              // INTERIOR COLOR
+              case SDLK_b:
+                color_inside = !color_inside;
+                printf ("Interior color: %s\n", color_inside ? "on" : "off");
+                s.redraw = true;
+                break;
+
+              // FORMULA
+              case SDLK_m:
+                terminate ();
+
+                orbit_cache.valid = false;
+
+                s.formula = FORMULA_MANDELBROT;
+
+                s.redraw = true;
+                break;
+
+              case SDLK_o:
+                terminate ();
+
+                orbit_cache.valid = false;
+
+                s.formula = FORMULA_OMNIBROT;
+
+                s.redraw = true;
+                break;
+
+              // OMNIBROT "a" PARAMETER
+              case SDLK_LEFTBRACKET:
+                terminate ();
+
+                s.omni_a = fmax (s.omni_a / 2.0, 1e-6);
+
+                s.redraw = true;
+                break;
+
+              case SDLK_RIGHTBRACKET:
+                terminate ();
+
+                s.omni_a = fmin (s.omni_a * 2.0, 1.0);
+
+                s.redraw = true;
+                break;
+
+              // RESET
+              case SDLK_x:
+                terminate ();
+
+                s.scene->width = 8.0;
+                s.scene->width_exp = 0;
+
+                mpfr_set_d (s.scene->c_re, -0.75, MPFR_RNDN);
+                mpfr_set_d (s.scene->c_im, +0.00, MPFR_RNDN);
+
+                s.pan_x = 0.0;
+                s.pan_y = 0.0;
+                s.scale = 1.0;
+
+                s.redraw = true;
+                break;
+
+              // CENTER
+              case SDLK_c:
+                terminate ();
+
+                {
+                  i32 mx, my;
+                  SDL_GetMouseState (&mx, &my);
+
+                  mx -= s.w / 2.0;
+                  my -= s.h / 2.0;
+
+                  s.pan_x += mx / s.scale;
+                  s.pan_y += my / s.scale;
+                }
+
+                s.redraw = true;
+                break;
+
+              // LOCATE MINIBROT: jump the centre to the nearest minibrot using
+              // RFF's first-order offset off = -Z_L / bn_L (MB2Locator), where L
+              // is the FPG guard stop.  Only meaningful when the guard fired
+              // before escape and the offset lands within a couple of view
+              // widths; a boundary view's z/bn is far outside and is rejected.
+              case SDLK_l:
+                {
+                  f64 ore, oim;
+                  i32 oe;
+
+                  if (!reference_orbit.valid || !reference_orbit.fpg_limit)
+                    {
+                      printf ("locate minibrot: no FPG guard stop\n");
+                      break;
+                    }
+
+                  if (reference_orbit.escape_iter
+                      && reference_orbit.fpg_limit > reference_orbit.escape_iter)
+                    {
+                      printf ("locate minibrot: boundary view (guard after"
+                              " escape), skipped\n");
+                      break;
+                    }
+
+                  if (!orbit_minibrot_offset (&reference_orbit, &ore, &oim, &oe))
+                    {
+                      printf ("locate minibrot: offset unavailable\n");
+                      break;
+                    }
+
+                  const f64 off_log2 =
+                    isfinite (ore) && (ore != 0.0 || oim != 0.0)
+                    ? (f64) oe + log2 (hypot (ore, oim)) : -INFINITY;
+
+                  if (off_log2 > scene_log2_width (s.scene) + 2.0)
+                    {
+                      printf ("locate minibrot: offset 2^%.1f is outside the"
+                              " view (2^%.1f), skipped\n",
+                              off_log2, scene_log2_width (s.scene));
+                      break;
+                    }
+
+                  terminate ();
+
+                  mpfr_t off;
+                  mpfr_init2 (off, FLOAT_PREC);
+                  mpfr_set_d (off, ore, MPFR_RNDN);
+                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
+                  mpfr_add (s.scene->c_re, s.scene->c_re, off, MPFR_RNDN);
+                  mpfr_set_d (off, oim, MPFR_RNDN);
+                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
+                  mpfr_add (s.scene->c_im, s.scene->c_im, off, MPFR_RNDN);
+                  mpfr_clear (off);
+
+                  s.pan_x = 0.0;
+                  s.pan_y = 0.0;
+                  s.scale = 1.0;
+                  s.redraw = true;
+
+                  printf ("locate minibrot: offset 2^%.1f (view 2^%.1f),"
+                          " fpg_limit %llu\n",
+                          off_log2, scene_log2_width (s.scene),
+                          (unsigned long long) reference_orbit.fpg_limit);
+                }
+                break;
+
+              // BAILOUT+
+              case SDLK_INSERT:
+                terminate ();
+
+                s.scene->bailout *= 2.0;
+
+                s.redraw = true;
+                break;
+
+              // BAILOUT-
+              case SDLK_DELETE:
+                terminate ();
+
+                s.scene->bailout = fmax (s.scene->bailout / 2.0, 2.0);
+
+                s.redraw = true;
+                break;
+
+              // ITER_MAX+
+              case SDLK_HOME:
+                auto_iter = false;
+                auto_state = AUTO_OFF;
+
+                if (s.scene->iter_max < MAX_ITER_MAX)
+                  apply_iter_max (s.scene->iter_max * 2);
+
+                s.redraw = true;
+                break;
+
+              // ITER_MAX-
+              case SDLK_END:
+                auto_iter = false;
+                auto_state = AUTO_OFF;
+
+                if (s.scene->iter_max > 1)
+                  apply_iter_max (s.scene->iter_max / 2);
+
+                s.redraw = true;
+                break;
+
+              // ITER_PER_COLOR+
+              case SDLK_PAGEUP:
+                terminate ();
+
+                s.scene->iter_per_color *= 2;
+
+                s.redraw = true;
+                break;
+
+              // ITER_PER_COLOR-
+              case SDLK_PAGEDOWN:
+                terminate ();
+
+                s.scene->iter_per_color = imax (s.scene->iter_per_color / 2, 1);
+
+                s.redraw = true;
+                break;
+
+              // PERIOD TOL +
+              case SDLK_PERIOD:
+                terminate ();
+
+                period_tol *= 10.0;
+
+                printf ("Period tol: %g\n", period_tol);
+                s.redraw = true;
+                break;
+
+              // PERIOD TOL -
+              case SDLK_COMMA:
+                terminate ();
+
+                period_tol = fmax (period_tol / 10.0, 1e-61);
+
+                printf ("Period tol: %g\n", period_tol);
+                s.redraw = true;
+                break;
+
+              case SDLK_s:
+                {
+                  time_t raw_time;
+                  struct tm *time_info;
+                  char save_path[128];
+
+                  time (&raw_time);
+                  time_info = localtime (&raw_time);
+
+                  strftime (save_path, sizeof save_path, "%Y%m%d_%H%M%S.sce", time_info);
+
+                  scene_save (save_path, s.scene);
+
+                  printf ("Saved '%s'\n", save_path);
+                }
+                break;
+
+#ifndef __ANDROID__
+              case SDLK_r:
+                if (rendering_video)
+                  break;
+
+                if (SDL_GetModState () & KMOD_SHIFT)
+                  {
+                    if (recording)
+                      break;
+
+                    generate_reverse_views (reverse_start_path, s.scene,
+                                            reverse_dir_out, reverse_frames);
+                    break;
+                  }
+
+                if (!recording)
+                  {
+                    recorded_views_free ();
+
+                    recording = true;
+
+                    // Recording captures full-resolution frames: suspend the
+                    // half-res/FSRCNN preview for the whole recording session.
+                    if (preview_mode)
+                      {
+                        terminate ();
+                        preview_update_dims ();
+                        preview_restart ();
+                      }
+
+                    // Vibe zoom gives a smooth trajectory while recording.
+                    vibe = true;
+
+                    printf ("Recording started\n");
+                  }
+                else
+                  {
+                    recording = false;
+
+                    vibe = false;
+
+                    if (recorded_count == 0)
+                      {
+                        printf ("No frames recorded\n");
+
+                        if (preview_mode)
+                          {
+                            terminate ();
+                            preview_update_dims ();
+                            preview_restart ();
+                          }
+                      }
+                    else
+                      {
+                        start_render_phase ();
+                      }
+                  }
+
+                s.redraw = true;
+                break;
+
+#endif
+
+              case SDLK_1:
+                terminate ();
+
+                s.ss = 1;
+
+                s.redraw = true;
+                break;
+
+              case SDLK_2:
+                terminate ();
+
+                s.ss = 2;
+
+                s.redraw = true;
+                break;
+
+              case SDLK_4:
+                terminate ();
+
+                s.ss = 4;
+
+                s.redraw = true;
+                break;
+
+              case SDLK_8:
+                terminate ();
+
+                s.ss = 8;
+
+                s.redraw = true;
+                break;
+
+#ifdef __ANDROID__
+              case ANDROID_ACT_INFO:
+                ui_info = !ui_info;
+                break;
+
+              case ANDROID_ACT_HELP:
+                ui_help = !ui_help;
+                break;
+
+              case ANDROID_ACT_TOOLBAR:
+                android_ui_toggle_toolbar ();
+                break;
+
+              case ANDROID_ACT_ZOOM_IN:
+              case ANDROID_ACT_ZOOM_OUT:
+                {
+                  const f64 factor = key == ANDROID_ACT_ZOOM_IN
+                    ? 1.4 : 1.0 / 1.4;
+                  android_zoom (factor, (f64) s.w / 2.0, (f64) s.h / 2.0);
+                }
+                break;
+
+              case ANDROID_ACT_CENTER:
+                {
+                  int tx, ty;
+                  android_ui_last_tap (&tx, &ty);
+
+                  const f64 mx = tx - s.w / 2.0;
+                  const f64 my = ty - s.h / 2.0;
+
+                  terminate ();
+
+                  s.pan_x += mx / s.scale;
+                  s.pan_y += my / s.scale;
+                  s.redraw = true;
+                }
+                break;
+
+              case ANDROID_ACT_SSAA_CYCLE:
+                terminate ();
+
+                s.ss = s.ss == 1 ? 2 : s.ss == 2 ? 4 : s.ss == 4 ? 8 : 1;
+
+                s.redraw = true;
+                break;
+
+              case ANDROID_ACT_FORMULA_TOGGLE:
+                terminate ();
+
+                orbit_cache.valid = false;
+
+                s.formula = s.formula == FORMULA_MANDELBROT
+                  ? FORMULA_OMNIBROT : FORMULA_MANDELBROT;
+
+                s.redraw = true;
+                break;
+#endif
+              default:
+                break;
+              }
+}
+
+
 int
 main (i32 argc, char **argv)
 {
@@ -3056,10 +3572,21 @@ main (i32 argc, char **argv)
 
   const char *scene_path = NULL;
 
+#ifdef __ANDROID__
+  {
+    /* Assets are unpacked here by MainActivity; all relative scene and
+       palette paths then work unchanged.  Touch is handled through SDL finger
+       events, so suppress the synthetic mouse events. */
+    const char *home = SDL_AndroidGetInternalStoragePath ();
+    if (home)
+      chdir (home);
+
+    SDL_SetHint (SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint (SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+  }
+#endif
+
   const char *reverse_target_path = NULL;
-  const char *reverse_start_path = NULL;
-  bool reverse_dir_out = true;
-  usize reverse_frames = 900;
 
   const char *c_re = NULL;
   const char *c_im = NULL;
@@ -3071,6 +3598,15 @@ main (i32 argc, char **argv)
       const long v = strtol (reuse_env, NULL, 10);
       if (v > 0)
         keyframe_max_reuse = (i32) v;
+    }
+
+  const char *keymag_env = getenv ("MANDEX_KEYFRAME_MAG");
+
+  if (keymag_env)
+    {
+      const double v = atof (keymag_env);
+      if (v > 1.0)
+        keyframe_max_mag = v;
     }
 
   const char *bla_env = getenv ("MANDEX_BLA");
@@ -3531,9 +4067,13 @@ main (i32 argc, char **argv)
 
   if (scene_path == NULL)
     {
+#ifdef __ANDROID__
+      scene_path = "default.sce";
+#else
       fprintf (stderr, "Error: Scene path not specified\n");
       help (stderr, argv[0]);
       return 1;
+#endif
     }
 
   // Load scene
@@ -3610,7 +4150,9 @@ main (i32 argc, char **argv)
   printf ("Loaded '%s'\n", palette_path);
 
   SDL_Init (SDL_INIT_VIDEO);
+#ifndef __ANDROID__
   TTF_Init ();
+#endif
 
   if (fullscreen)
     {
@@ -3636,6 +4178,11 @@ main (i32 argc, char **argv)
     SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
     | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
   );
+
+#ifdef __ANDROID__
+  /* SDL ignores the requested size on Android; use the real surface size. */
+  SDL_GetWindowSize (s.window, &s.w, &s.h);
+#endif
 
   s.renderer = SDL_CreateRenderer (
     s.window,
@@ -3683,7 +4230,21 @@ main (i32 argc, char **argv)
     s.h
   );
 
+#ifndef __ANDROID__
   s.font = TTF_OpenFont (FONT_PATH, 18);
+#endif
+
+#ifdef __ANDROID__
+  {
+    const struct android_ui_host ui_host = {
+      .action = handle_action,
+      .pan = android_pan,
+      .zoom = android_zoom,
+      .gesture_end = android_gesture_end
+    };
+    android_ui_init (s.renderer, &ui_host);
+  }
+#endif
 
   s.running = true;
 
@@ -3800,9 +4361,6 @@ main (i32 argc, char **argv)
   u32 compute_image_start = SDL_GetTicks ();
   u32 compute_image_total = 0;
 
-  bool ui_info = false;
-  bool ui_help = false;
-
   while (s.running)
     {
       SDL_Event event;
@@ -3815,390 +4373,16 @@ main (i32 argc, char **argv)
             break;
 
           case SDL_KEYDOWN:
-            switch (event.key.keysym.sym)
-              {
-              case SDLK_ESCAPE:
-                terminate ();
-                break;
-
-              case SDLK_LALT:
-              case SDLK_RALT:
-                ui_info = !ui_info;
-                break;
-
-              case SDLK_F1:
-              case SDLK_h:
-                ui_help = !ui_help;
-                break;
-
-              case SDLK_v:
-                vibe = !vibe;
-                if (!vibe)
-                  {
-                    canvas_frozen = false;
-                    vibe_rendering = false;
-                  }
-                printf ("Vibe zoom: %s\n", vibe ? "on" : "off");
-
-                if (vibe)
-                  {
-                    // Disable SSAA in vibe mode for speed.
-                    s.ss_prev = s.ss;
-                    s.ss = 1;
-                  }
-                else if (s.ss_prev > 0)
-                  {
-                    s.ss = s.ss_prev;
-                  }
-
-                s.redraw = true;
-                break;
-
-              // ADAPTIVE ITERATIONS
-              case SDLK_i:
-                auto_iter = !auto_iter;
-                auto_state = auto_iter ? AUTO_HOLD : AUTO_OFF;
-                printf ("Adaptive iterations: %s\n", auto_iter ? "on" : "off");
-                s.redraw = true;
-                break;
-
-              // INTERIOR COLOR
-              case SDLK_b:
-                color_inside = !color_inside;
-                printf ("Interior color: %s\n", color_inside ? "on" : "off");
-                s.redraw = true;
-                break;
-
-              // FORMULA
-              case SDLK_m:
-                terminate ();
-
-                orbit_cache.valid = false;
-
-                s.formula = FORMULA_MANDELBROT;
-
-                s.redraw = true;
-                break;
-
-              case SDLK_o:
-                terminate ();
-
-                orbit_cache.valid = false;
-
-                s.formula = FORMULA_OMNIBROT;
-
-                s.redraw = true;
-                break;
-
-              // OMNIBROT "a" PARAMETER
-              case SDLK_LEFTBRACKET:
-                terminate ();
-
-                s.omni_a = fmax (s.omni_a / 2.0, 1e-6);
-
-                s.redraw = true;
-                break;
-
-              case SDLK_RIGHTBRACKET:
-                terminate ();
-
-                s.omni_a = fmin (s.omni_a * 2.0, 1.0);
-
-                s.redraw = true;
-                break;
-
-              // RESET
-              case SDLK_x:
-                terminate ();
-
-                s.scene->width = 8.0;
-                s.scene->width_exp = 0;
-
-                mpfr_set_d (s.scene->c_re, -0.75, MPFR_RNDN);
-                mpfr_set_d (s.scene->c_im, +0.00, MPFR_RNDN);
-
-                s.pan_x = 0.0;
-                s.pan_y = 0.0;
-                s.scale = 1.0;
-
-                s.redraw = true;
-                break;
-
-              // CENTER
-              case SDLK_c:
-                terminate ();
-
-                {
-                  i32 mx, my;
-                  SDL_GetMouseState (&mx, &my);
-
-                  mx -= s.w / 2.0;
-                  my -= s.h / 2.0;
-
-                  s.pan_x += mx / s.scale;
-                  s.pan_y += my / s.scale;
-                }
-
-                s.redraw = true;
-                break;
-
-              // LOCATE MINIBROT: jump the centre to the nearest minibrot using
-              // RFF's first-order offset off = -Z_L / bn_L (MB2Locator), where L
-              // is the FPG guard stop.  Only meaningful when the guard fired
-              // before escape and the offset lands within a couple of view
-              // widths; a boundary view's z/bn is far outside and is rejected.
-              case SDLK_l:
-                {
-                  f64 ore, oim;
-                  i32 oe;
-
-                  if (!reference_orbit.valid || !reference_orbit.fpg_limit)
-                    {
-                      printf ("locate minibrot: no FPG guard stop\n");
-                      break;
-                    }
-
-                  if (reference_orbit.escape_iter
-                      && reference_orbit.fpg_limit > reference_orbit.escape_iter)
-                    {
-                      printf ("locate minibrot: boundary view (guard after"
-                              " escape), skipped\n");
-                      break;
-                    }
-
-                  if (!orbit_minibrot_offset (&reference_orbit, &ore, &oim, &oe))
-                    {
-                      printf ("locate minibrot: offset unavailable\n");
-                      break;
-                    }
-
-                  const f64 off_log2 =
-                    isfinite (ore) && (ore != 0.0 || oim != 0.0)
-                    ? (f64) oe + log2 (hypot (ore, oim)) : -INFINITY;
-
-                  if (off_log2 > scene_log2_width (s.scene) + 2.0)
-                    {
-                      printf ("locate minibrot: offset 2^%.1f is outside the"
-                              " view (2^%.1f), skipped\n",
-                              off_log2, scene_log2_width (s.scene));
-                      break;
-                    }
-
-                  terminate ();
-
-                  mpfr_t off;
-                  mpfr_init2 (off, FLOAT_PREC);
-                  mpfr_set_d (off, ore, MPFR_RNDN);
-                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
-                  mpfr_add (s.scene->c_re, s.scene->c_re, off, MPFR_RNDN);
-                  mpfr_set_d (off, oim, MPFR_RNDN);
-                  mpfr_mul_2si (off, off, (long) oe, MPFR_RNDN);
-                  mpfr_add (s.scene->c_im, s.scene->c_im, off, MPFR_RNDN);
-                  mpfr_clear (off);
-
-                  s.pan_x = 0.0;
-                  s.pan_y = 0.0;
-                  s.scale = 1.0;
-                  s.redraw = true;
-
-                  printf ("locate minibrot: offset 2^%.1f (view 2^%.1f),"
-                          " fpg_limit %llu\n",
-                          off_log2, scene_log2_width (s.scene),
-                          (unsigned long long) reference_orbit.fpg_limit);
-                }
-                break;
-
-              // BAILOUT+
-              case SDLK_INSERT:
-                terminate ();
-
-                s.scene->bailout *= 2.0;
-
-                s.redraw = true;
-                break;
-
-              // BAILOUT-
-              case SDLK_DELETE:
-                terminate ();
-
-                s.scene->bailout = fmax (s.scene->bailout / 2.0, 2.0);
-
-                s.redraw = true;
-                break;
-
-              // ITER_MAX+
-              case SDLK_HOME:
-                auto_iter = false;
-                auto_state = AUTO_OFF;
-
-                if (s.scene->iter_max < MAX_ITER_MAX)
-                  apply_iter_max (s.scene->iter_max * 2);
-
-                s.redraw = true;
-                break;
-
-              // ITER_MAX-
-              case SDLK_END:
-                auto_iter = false;
-                auto_state = AUTO_OFF;
-
-                if (s.scene->iter_max > 1)
-                  apply_iter_max (s.scene->iter_max / 2);
-
-                s.redraw = true;
-                break;
-
-              // ITER_PER_COLOR+
-              case SDLK_PAGEUP:
-                terminate ();
-
-                s.scene->iter_per_color *= 2;
-
-                s.redraw = true;
-                break;
-
-              // ITER_PER_COLOR-
-              case SDLK_PAGEDOWN:
-                terminate ();
-
-                s.scene->iter_per_color = imax (s.scene->iter_per_color / 2, 1);
-
-                s.redraw = true;
-                break;
-
-              // PERIOD TOL +
-              case SDLK_PERIOD:
-                terminate ();
-
-                period_tol *= 10.0;
-
-                printf ("Period tol: %g\n", period_tol);
-                s.redraw = true;
-                break;
-
-              // PERIOD TOL -
-              case SDLK_COMMA:
-                terminate ();
-
-                period_tol = fmax (period_tol / 10.0, 1e-61);
-
-                printf ("Period tol: %g\n", period_tol);
-                s.redraw = true;
-                break;
-
-              case SDLK_s:
-                {
-                  time_t raw_time;
-                  struct tm *time_info;
-                  char save_path[128];
-
-                  time (&raw_time);
-                  time_info = localtime (&raw_time);
-
-                  strftime (save_path, sizeof save_path, "%Y%m%d_%H%M%S.sce", time_info);
-
-                  scene_save (save_path, s.scene);
-
-                  printf ("Saved '%s'\n", save_path);
-                }
-                break;
-
-              case SDLK_r:
-                if (rendering_video)
-                  break;
-
-                if (SDL_GetModState () & KMOD_SHIFT)
-                  {
-                    if (recording)
-                      break;
-
-                    generate_reverse_views (reverse_start_path, s.scene,
-                                            reverse_dir_out, reverse_frames);
-                    break;
-                  }
-
-                if (!recording)
-                  {
-                    recorded_views_free ();
-
-                    recording = true;
-
-                    // Recording captures full-resolution frames: suspend the
-                    // half-res/FSRCNN preview for the whole recording session.
-                    if (preview_mode)
-                      {
-                        terminate ();
-                        preview_update_dims ();
-                        preview_restart ();
-                      }
-
-                    // Vibe zoom gives a smooth trajectory while recording.
-                    vibe = true;
-
-                    printf ("Recording started\n");
-                  }
-                else
-                  {
-                    recording = false;
-
-                    vibe = false;
-
-                    if (recorded_count == 0)
-                      {
-                        printf ("No frames recorded\n");
-
-                        if (preview_mode)
-                          {
-                            terminate ();
-                            preview_update_dims ();
-                            preview_restart ();
-                          }
-                      }
-                    else
-                      {
-                        start_render_phase ();
-                      }
-                  }
-
-                s.redraw = true;
-                break;
-
-              case SDLK_1:
-                terminate ();
-
-                s.ss = 1;
-
-                s.redraw = true;
-                break;
-
-              case SDLK_2:
-                terminate ();
-
-                s.ss = 2;
-
-                s.redraw = true;
-                break;
-
-              case SDLK_4:
-                terminate ();
-
-                s.ss = 4;
-
-                s.redraw = true;
-                break;
-
-              case SDLK_8:
-                terminate ();
-
-                s.ss = 8;
-
-                s.redraw = true;
-                break;
-
-              default:
-                break;
-              }
+            handle_action (event.key.keysym.sym);
             break;
+
+#ifdef __ANDROID__
+          case SDL_FINGERDOWN:
+          case SDL_FINGERMOTION:
+          case SDL_FINGERUP:
+            android_ui_event (&event, s.w, s.h);
+            break;
+#endif
 
           case SDL_MOUSEBUTTONDOWN:
             if (event.button.button == SDL_BUTTON_RIGHT)
@@ -5392,6 +5576,10 @@ main (i32 argc, char **argv)
         write_text (10, 10, 196, 196, 196, "Rendering video: %zu/%zu",
                     render_index, recorded_count);
 
+#ifdef __ANDROID__
+      android_ui_draw (s.renderer, s.w, s.h);
+#endif
+
       SDL_RenderPresent (s.renderer);
     }
 
@@ -5440,7 +5628,9 @@ main (i32 argc, char **argv)
 
   gpu_shutdown ();
 
+#ifndef __ANDROID__
   TTF_Quit ();
+#endif
   SDL_Quit ();
 
   if (getenv ("MANDEX_PA_STATS"))

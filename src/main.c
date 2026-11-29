@@ -919,7 +919,16 @@ can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
     return false;
 
   if (kv->formula != v->formula) return false;
-  if (kv->recorded_iter_max != v->recorded_iter_max) return false;
+  // A slow-mo reverse video ramps iter_max gradually.  The warp is an
+  // approximate resample anyway, so a keyframe whose iteration budget is
+  // within 2x is still a usable source; the zoom-limit check below bounds the
+  // span as well.
+  {
+    const u64 a = v->recorded_iter_max;
+    const u64 b = kv->recorded_iter_max;
+    if (a > b ? a > b * 2 : b > a * 2)
+      return false;
+  }
   if (kv->iter_per_color != v->iter_per_color) return false;
   if (kv->ss != v->ss) return false;
   if (kv->color_inside != v->color_inside) return false;

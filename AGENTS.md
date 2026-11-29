@@ -350,6 +350,20 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   `c(t) = c_target - (c_target - c_start) * w(t)/w_start`, width geometric.
 - Per-frame `iter_max` follows log-depth (deep frames only get the full N),
   with a bounded probe raising it if pixels are still changing.
+- Gotcha: the log-depth schedule can sit *below* what the target needs, because
+  the centre is target-anchored from very early (the offset scales with
+  `w/w_start`) while `iter_max` ramps slowly. When a frame's `iter_max` is under
+  the target boundary's escape iteration, every pixel reaches `iter_max` and is
+  painted the interior colour, so the frame is a solid band; the probe does not
+  catch it (a uniformly-inside view has no changing pixels). Measured on the
+  offline `default -> 20261126_091423` render (900 frames, binary `065d81d`):
+  frames 246-824 (579/900) were solid RGB(24,20,48); frame 824 has
+  `iter_max = 15 822 361` and frame 825 `15 981 750`, straddling the target's
+  escape iteration `15 908 838`. Confirmed at a fixed width (2.768e-83):
+  `iter_max 15.822M -> 1` colour, `15.982M -> 1181` colours. To avoid it, the
+  schedule must reach the target's escape/reference length before the view
+  becomes target-dominated (or the probe must raise N when a frame is
+  all-interior).
 
 ## Neural preview
 - `--preview`: fractal is computed into `preview_render_image` at half of

@@ -608,7 +608,8 @@ start_render_phase (void)
             {
               const struct view_state *v = &recorded_views[i];
 
-              fprintf (f, "%zu %.17e 2^%d ", i, v->width, v->width_exp);
+              fprintf (f, "%zu %.17e 2^%d iter=%llu ", i, v->width,
+                       v->width_exp, (unsigned long long) v->iter_max);
               mpfr_out_str (f, 10, 0, v->c_re_hi, MPFR_RNDN);
               fputc (' ', f);
               mpfr_out_str (f, 10, 0, v->c_im_hi, MPFR_RNDN);
@@ -816,9 +817,14 @@ generate_reverse_views (const char *start_path, const struct scene *target,
       if (n > MAX_ITER_MAX) n = MAX_ITER_MAX;
 
       // Safety net: raise the schedule if pixels still move at that N.  The
-      // probe walks f64, so it is skipped once the frame is deep (the log-depth
-      // schedule above is already at full N there).
-      if (v->width_exp == 0)
+      // probe samples at `probe_center + dx` in f64, so it is meaningless once
+      // dx falls below the f64 ulp of the centre (~2e-16 for an O(1) centre):
+      // every sample collapses to the centre and the probe neither grows nor
+      // shrinks N.  width_exp == 0 is not enough (a width of 1e-33 is shallow
+      // but far below f64 resolution), so also require the view width to be
+      // resolvable.  Skipping it is what keeps deep frames from (a) burning
+      // ~1 s per probe attempt and (b) growing N on a degenerate sample.
+      if (v->width_exp == 0 && w > 1e-13)
         {
           const u64 saved_deadline = probe_deadline_ms;
           const u64 saved_min_samples = probe_min_samples;

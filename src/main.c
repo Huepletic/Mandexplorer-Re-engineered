@@ -602,6 +602,7 @@ start_render_phase (void)
             "ffmpeg -y -hide_banner -loglevel error "
             "-f rawvideo -pix_fmt rgb24 -s %dx%d -r 30 -i - "
             "-c:v libx264 -pix_fmt yuv444p -preset fast -g 60 "
+            "-flush_packets 1 "
             "-movflags +frag_keyframe+empty_moov "
             "\"%s\"",
             s.w, s.h, video_path);

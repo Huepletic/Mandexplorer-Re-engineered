@@ -207,7 +207,9 @@ static bool canvas_frozen = false;
 static bool vibe_rendering = false;
 
 // File scope so the preview path knows whether this is a vibe stream.
-static bool vibe = false;
+// Vibe is the default navigation mode: the expanding render circle and the
+// virtual cursor are the normal way to explore, on desktop and touch alike.
+static bool vibe = true;
 
 static usize *render_counts = NULL;
 static usize render_counts_cap = 0;
@@ -216,6 +218,10 @@ static usize render_counts_cap = 0;
 // render_pixels in stride order, so the number of finished work items is also
 // the length of the rendered prefix when sorted by distance from the mouse.
 static _Atomic usize render_items_done;
+// How many of those pixels never escaped at the current iter_max.  A circle
+// that is almost entirely interior means N is too low, not that the view is
+// settled -- grow N and restart instead of waiting for a full frame.
+static _Atomic usize interior_items_done;
 
 
 // Probe snapshot.  It is filled when a render starts and is only read by the
@@ -249,6 +255,17 @@ static u64 auto_render_ms;
 static f64 auto_sensitivity;
 static enum auto_iter_state auto_state = AUTO_HOLD;
 static f64 period_tol = 1e-40;
+
+// On touch devices a false cycle is most likely at deep zoom, where the
+// reference wraps.  Cycle detection is switched off below this view width.
+#define PERIOD_AUTO_OFF_LOG2W log2 (1e-5)
+static bool period_auto_off = false;
+
+static bool
+period_enabled (void)
+{
+  return period_tol > 1e-61 && !period_auto_off;
+}
 
 // At deep zoom a minibrot interior is normally pure black, which looks like
 // an unrendered hole.  Paint it dark blue so the small Mandelbrot silhouette
@@ -336,6 +353,16 @@ static struct view_state keyframe_view;
 static bool has_keyframe = false;
 static bool keyframe_pending = false;
 static usize keyframe_render_index = 0;
+
+// The previous segment's keyframe, kept so the first frames of a new segment
+// can cross-fade from the soft end of the old one into the fresh render.  A
+// 3x keyframe warp genuinely loses resolution, so the sharpness falls through
+// the segment and would snap back at the next keyframe; the fade turns that
+// step into a short focus pull.
+static struct image *keyframe_image_prev = NULL;
+static struct view_state keyframe_view_prev;
+static bool has_keyframe_prev = false;
+static i32 keyframe_blend_frames = 6;
 
 
 // Recording mode state.
@@ -556,9 +583,6 @@ probe_job (void *argument);
 static bool
 can_reuse_keyframe (const struct view_state *kv, const struct view_state *v);
 
-static void
-warp_keyframe (const struct view_state *kv, const struct view_state *v);
-
 static u32
 bilinear_sample (const struct image *img, f64 x, f64 y);
 
@@ -585,6 +609,7 @@ start_render_phase (void)
   render_index = 0;
   video_frame_pending = false;
   has_keyframe = false;
+  has_keyframe_prev = false;
   keyframe_pending = false;
   keyframe_render_index = 0;
 
@@ -999,32 +1024,311 @@ bilinear_sample (const struct image *img, f64 x, f64 y)
 }
 
 
+#define WARP_PI 3.14159265358979323846
+
+// Lanczos-3 kernel for the keyframe warp.  Bilinear magnification by up to
+// several times drops high-frequency detail, so the last frame of a slow-mo
+// segment is visibly softer than the fresh keyframe that follows it: a "snap
+// into focus" once per segment.  Lanczos keeps the magnified frame close to the
+// source sharpness.
+//
+// The kernel is tabulated once: evaluating sin() per tap made the warp several
+// times slower than the bilinear one, and the warp is the bulk of every
+// slow-mo video frame.
+#define LZ_TAPS   6
+#define LZ_LUT_N  512
+
+static f64 lz_lut[LZ_LUT_N + 1];
+static bool lz_lut_ready = false;
+
 static void
-warp_keyframe (const struct view_state *kv, const struct view_state *v)
+lz_lut_init (void)
 {
+  if (lz_lut_ready)
+    return;
+
+  for (i32 i = 0; i <= LZ_LUT_N; ++i)
+    {
+      const f64 t = 3.0 * (f64) i / (f64) LZ_LUT_N;
+
+      if (t < 1e-12)
+        lz_lut[i] = 1.0;
+      else
+        {
+          const f64 pt = WARP_PI * t;
+          lz_lut[i] = 3.0 * sin (pt) * sin (pt / 3.0) / (pt * pt);
+        }
+    }
+
+  lz_lut_ready = true;
+}
+
+static f64
+lanczos_weight (f64 t)
+{
+  if (t < 0.0)
+    t = -t;
+
+  if (t >= 3.0)
+    return 0.0;
+
+  const f64 u = t * ((f64) LZ_LUT_N / 3.0);
+  const i32 i = (i32) u;
+  const f64 f = u - (f64) i;
+
+  return lz_lut[i] * (1.0 - f) + lz_lut[i + 1] * f;
+}
+
+static u32
+lanczos_sample (const struct image *img, f64 x, f64 y)
+{
+  const i32 W = img->w;
+  const i32 H = img->h;
+
+  const i32 x0 = (i32) floor (x) - (LZ_TAPS / 2 - 1);
+  const i32 y0 = (i32) floor (y) - (LZ_TAPS / 2 - 1);
+
+  f64 wx[LZ_TAPS], wy[LZ_TAPS];
+  i32 xb[LZ_TAPS], yr[LZ_TAPS];
+
+  for (i32 i = 0; i < LZ_TAPS; ++i)
+    {
+      wx[i] = lanczos_weight (x - (f64) (x0 + i));
+
+      i32 sx = x0 + i;
+      if (sx < 0) sx = 0;
+      if (sx > W - 1) sx = W - 1;
+      xb[i] = sx;
+
+      wy[i] = lanczos_weight (y - (f64) (y0 + i));
+
+      i32 sy = y0 + i;
+      if (sy < 0) sy = 0;
+      if (sy > H - 1) sy = H - 1;
+      yr[i] = sy * W;
+    }
+
+  f64 r = 0.0, g = 0.0, b = 0.0, ws = 0.0;
+
+  for (i32 j = 0; j < LZ_TAPS; ++j)
+    {
+      const f64 wj = wy[j];
+
+      if (wj == 0.0)
+        continue;
+
+      const i32 base = yr[j];
+
+      for (i32 i = 0; i < LZ_TAPS; ++i)
+        {
+          const f64 w = wx[i] * wj;
+
+          if (w == 0.0)
+            continue;
+
+          // Relaxed load: the keyframe buffer is fixed for the whole segment.
+          const u32 c = atomic_load_explicit (&img->pixels[base + xb[i]],
+                                             memory_order_relaxed);
+
+          r += w * (f64) ((c >> 16) & 0xFF);
+          g += w * (f64) ((c >> 8) & 0xFF);
+          b += w * (f64) (c & 0xFF);
+          ws += w;
+        }
+    }
+
+  if (ws == 0.0)
+    ws = 1.0;
+
+  r = r / ws;
+  g = g / ws;
+  b = b / ws;
+
+  if (r < 0.0) r = 0.0;
+  if (g < 0.0) g = 0.0;
+  if (b < 0.0) b = 0.0;
+  if (r > 255.0) r = 255.0;
+  if (g > 255.0) g = 255.0;
+  if (b > 255.0) b = 255.0;
+
+  return color_rgb ((u8) (r + 0.5), (u8) (g + 0.5), (u8) (b + 0.5));
+}
+
+
+// Catmull-Rom cubic kernel: sharper than bilinear for magnification, and close
+// to Lanczos-3 in detail at half the tap count.
+static f64
+cubic_weight (f64 t)
+{
+  if (t < 0.0)
+    t = -t;
+
+  if (t < 1.0)
+    return 1.5 * t * t * t - 2.5 * t * t + 1.0;
+
+  if (t < 2.0)
+    return -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0;
+
+  return 0.0;
+}
+
+static u32
+bicubic_sample (const struct image *img, f64 x, f64 y)
+{
+  const i32 W = img->w;
+  const i32 H = img->h;
+
+  const i32 x0 = (i32) floor (x) - 1;
+  const i32 y0 = (i32) floor (y) - 1;
+
+  f64 r = 0.0, g = 0.0, b = 0.0, ws = 0.0;
+
+  for (i32 j = 0; j < 4; ++j)
+    {
+      const f64 wy = cubic_weight (y - (f64) (y0 + j));
+
+      if (wy == 0.0)
+        continue;
+
+      i32 sy = y0 + j;
+      if (sy < 0) sy = 0;
+      if (sy > H - 1) sy = H - 1;
+
+      const i32 rb = sy * W;
+
+      for (i32 i = 0; i < 4; ++i)
+        {
+          const f64 w = cubic_weight (x - (f64) (x0 + i)) * wy;
+
+          if (w == 0.0)
+            continue;
+
+          i32 sx = x0 + i;
+          if (sx < 0) sx = 0;
+          if (sx > W - 1) sx = W - 1;
+
+          const u32 c = atomic_load_explicit (&img->pixels[rb + sx],
+                                              memory_order_relaxed);
+
+          r += w * (f64) ((c >> 16) & 0xFF);
+          g += w * (f64) ((c >> 8) & 0xFF);
+          b += w * (f64) (c & 0xFF);
+          ws += w;
+        }
+    }
+
+  if (ws == 0.0)
+    ws = 1.0;
+
+  r = r / ws;
+  g = g / ws;
+  b = b / ws;
+
+  if (r < 0.0) r = 0.0;
+  if (g < 0.0) g = 0.0;
+  if (b < 0.0) b = 0.0;
+  if (r > 255.0) r = 255.0;
+  if (g > 255.0) g = 255.0;
+  if (b > 255.0) b = 255.0;
+
+  return color_rgb ((u8) (r + 0.5), (u8) (g + 0.5), (u8) (b + 0.5));
+}
+
+
+// Keyframe-warp resampler: 0 = bilinear, 1 = bicubic (default), 2 = Lanczos-3.
+// Overridable through MANDEX_WARP for A/B measurement.
+static i32 warp_filter = 1;
+
+
+static u32
+warp_sample (const struct image *img, f64 kx, f64 ky)
+{
+  if (warp_filter == 0)
+    return bilinear_sample (img, kx, ky);
+
+  if (warp_filter == 2)
+    return lanczos_sample (img, kx, ky);
+
+  return bicubic_sample (img, kx, ky);
+}
+
+static u32
+warp_blend (u32 c, u32 p, f64 a)
+{
+  const f64 b = 1.0 - a;
+
+  f64 r = ((c >> 16) & 0xFF) * b + ((p >> 16) & 0xFF) * a + 0.5;
+  f64 g = ((c >> 8) & 0xFF) * b + ((p >> 8) & 0xFF) * a + 0.5;
+  f64 bl = (c & 0xFF) * b + (p & 0xFF) * a + 0.5;
+
+  if (r < 0.0) r = 0.0;
+  if (g < 0.0) g = 0.0;
+  if (bl < 0.0) bl = 0.0;
+  if (r > 255.0) r = 255.0;
+  if (g > 255.0) g = 255.0;
+  if (bl > 255.0) bl = 255.0;
+
+  return color_rgb ((u8) r, (u8) g, (u8) bl);
+}
+
+// Resample `src` (the view `kv`) into s.image.  When `src_b` is given, the
+// result is `(1 - a) * src + a * src_b` sampled through `kvb`, which is how a
+// segment's first frames fade out of the previous keyframe.
+static void
+warp_image (const struct image *src, const struct view_state *kv,
+            const struct image *src_b, const struct view_state *kvb,
+            const struct view_state *v, f64 a)
+{
+  lz_lut_init ();
+
   const f64 S = v->width / kv->width;
 
   f64 Dx, Dy;
   view_offset_px (v, kv, &Dx, &Dy);
 
-  const f64 cx = (s.w / 2.0) * (1.0 - S) + Dx;
-  const f64 cy = (s.h / 2.0) * (1.0 - S) - Dy;
+  // The renderer samples pixel `x` at complex offset `(x - w/2 + 0.5)` from the
+  // centre (see the worker's `fx`/`fy`).  Matching that half-pixel convention
+  // keeps the warped frames geometrically identical to a full render, so the
+  // keyframe does not introduce a sub-pixel position step.
+  const f64 cx = (s.w / 2.0 - 0.5) * (1.0 - S) + Dx;
+  const f64 cy = (s.h / 2.0 - 0.5) * (1.0 - S) - Dy;
+
+  const bool fade = (src_b != NULL && a > 0.0);
+
+  f64 Sb = 1.0, cxb = 0.0, cyb = 0.0;
+
+  if (fade)
+    {
+      Sb = v->width / kvb->width;
+
+      f64 Dxb, Dyb;
+      view_offset_px (v, kvb, &Dxb, &Dyb);
+
+      cxb = (s.w / 2.0 - 0.5) * (1.0 - Sb) + Dxb;
+      cyb = (s.h / 2.0 - 0.5) * (1.0 - Sb) - Dyb;
+    }
 
   for (i32 y = 0; y < s.h; ++y)
     {
       const f64 ky = y * S + cy;
+      const f64 kyb = y * Sb + cyb;
 
       for (i32 x = 0; x < s.w; ++x)
         {
           const f64 kx = x * S + cx;
 
-          const u32 c = bilinear_sample (keyframe_image, kx, ky);
+          u32 c = warp_sample (src, kx, ky);
+
+          if (fade)
+            {
+              const u32 cp = warp_sample (src_b, x * Sb + cxb, kyb);
+              c = warp_blend (c, cp, a);
+            }
 
           image_set2 (s.image, x, y, c);
         }
     }
 }
-
 
 static void
 dump_ppm (void)
@@ -2071,14 +2375,19 @@ auto_iter_update (u64 render_ms, bool vibe)
       return;
     }
 
-  // Vibe mode is a navigation mode: texture scaling plus a fresh render every
-  // 15 steps.  Do not change N underneath it; refine after vibe is switched
-  // off, when the user is actually looking at a still image.
+#ifndef __ANDROID__
+  // On desktop vibe is a navigation mode: texture scaling plus a fresh render
+  // every 15 steps.  Do not change N underneath it; refine after vibe is
+  // switched off.  On touch devices vibe is the normal way to explore, so the
+  // adaptive controller must keep running there.
   if (vibe)
     {
       auto_state = AUTO_VIBE;
       return;
     }
+#else
+  (void) vibe;
+#endif
 
   if (!(probe_width > AUTO_DEEP_WIDTH) || !isfinite (probe_width))
     {
@@ -2441,7 +2750,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
         {
           const f64 dr = z_re - saved_re;
           const f64 di = z_im - saved_im;
-          if (period_tol > 1e-61 && dr * dr + di * di < period_tol * (1.0 + z_mag2))
+          if (period_enabled () && dr * dr + di * di < period_tol * (1.0 + z_mag2))
             {
               if (nx) *nx = 0.0;
               if (ny) *ny = 0.0;
@@ -2522,7 +2831,7 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
   u64 period = 1;
 
   const f64 log2_bailout2 = 2.0 * log2 (s.scene->bailout);
-  const bool check_period = period_tol > 1e-61;
+  const bool check_period = period_enabled ();
   const f64 log2_tol = check_period ? log2 (period_tol) : 0.0;
 
   // Stage 6: rebase on reaching the reference end (see mandelbrot()).
@@ -3119,6 +3428,42 @@ android_gesture_end (void)
 #endif
 
 
+// Shared by 'v' / the VIB button and the two-finger gesture, which only ever
+// turns vibe on (the VIB button remains the way to turn it off).
+static void
+set_vibe (bool on)
+{
+  if (vibe == on)
+    return;
+
+  vibe = on;
+
+  if (!vibe)
+    {
+      canvas_frozen = false;
+      vibe_rendering = false;
+    }
+
+  printf ("Vibe zoom: %s\n", vibe ? "on" : "off");
+
+#ifdef __ANDROID__
+  android_ui_set_vibe (vibe);
+#endif
+
+  if (vibe)
+    {
+      s.ss_prev = s.ss;
+      s.ss = 1;
+    }
+  else if (s.ss_prev > 0)
+    {
+      s.ss = s.ss_prev;
+    }
+
+  s.redraw = true;
+}
+
+
 // Dispatch a keyboard action or the equivalent touch-UI button.
 static void
 handle_action (int key)
@@ -3140,33 +3485,23 @@ handle_action (int key)
                 break;
 
               case SDLK_v:
-                vibe = !vibe;
-                if (!vibe)
-                  {
-                    canvas_frozen = false;
-                    vibe_rendering = false;
-                  }
-                printf ("Vibe zoom: %s\n", vibe ? "on" : "off");
-
-                if (vibe)
-                  {
-                    // Disable SSAA in vibe mode for speed.
-                    s.ss_prev = s.ss;
-                    s.ss = 1;
-                  }
-                else if (s.ss_prev > 0)
-                  {
-                    s.ss = s.ss_prev;
-                  }
-
-                s.redraw = true;
+                set_vibe (!vibe);
                 break;
 
               // ADAPTIVE ITERATIONS
               case SDLK_i:
+#ifdef __ANDROID__
+                /* Touch devices have no manual iteration control: iter_max
+                   always belongs to the adaptive controller.  The AUTO
+                   button only re-arms it after a hold. */
+                auto_iter = true;
+                auto_state = AUTO_HOLD;
+                printf ("Adaptive iterations: on (always)\n");
+#else
                 auto_iter = !auto_iter;
                 auto_state = auto_iter ? AUTO_HOLD : AUTO_OFF;
                 printf ("Adaptive iterations: %s\n", auto_iter ? "on" : "off");
+#endif
                 s.redraw = true;
                 break;
 
@@ -3336,6 +3671,7 @@ handle_action (int key)
 
               // ITER_MAX+
               case SDLK_HOME:
+#ifndef __ANDROID__
                 auto_iter = false;
                 auto_state = AUTO_OFF;
 
@@ -3343,10 +3679,12 @@ handle_action (int key)
                   apply_iter_max (s.scene->iter_max * 2);
 
                 s.redraw = true;
+#endif
                 break;
 
               // ITER_MAX-
               case SDLK_END:
+#ifndef __ANDROID__
                 auto_iter = false;
                 auto_state = AUTO_OFF;
 
@@ -3354,6 +3692,7 @@ handle_action (int key)
                   apply_iter_max (s.scene->iter_max / 2);
 
                 s.redraw = true;
+#endif
                 break;
 
               // ITER_PER_COLOR+
@@ -3507,6 +3846,14 @@ handle_action (int key)
                 break;
 
 #ifdef __ANDROID__
+              case ANDROID_ACT_VIBE_ON:
+                set_vibe (true);
+                break;
+
+              case ANDROID_ACT_VIBE_OFF:
+                set_vibe (false);
+                break;
+
               case ANDROID_ACT_INFO:
                 ui_info = !ui_info;
                 break;
@@ -3619,6 +3966,27 @@ main (i32 argc, char **argv)
         keyframe_max_mag = v;
     }
 
+  const char *warp_env = getenv ("MANDEX_WARP");
+
+  if (warp_env)
+    {
+      if (strcmp (warp_env, "bilinear") == 0)
+        warp_filter = 0;
+      else if (strcmp (warp_env, "lanczos") == 0)
+        warp_filter = 2;
+      else if (strcmp (warp_env, "bicubic") == 0)
+        warp_filter = 1;
+    }
+
+  const char *blend_env = getenv ("MANDEX_KEYFRAME_BLEND");
+
+  if (blend_env)
+    {
+      const long v = strtol (blend_env, NULL, 10);
+      if (v >= 0)
+        keyframe_blend_frames = (i32) v;
+    }
+
   const char *bla_env = getenv ("MANDEX_BLA");
 
   if (bla_env && strcmp (bla_env, "0") == 0)
@@ -3688,7 +4056,12 @@ main (i32 argc, char **argv)
     }
 
   if (getenv ("MANDEX_DUMP_ONCE"))
-    dump_once = true;
+    {
+      // Headless single-frame mode must render the whole image, not just the
+      // vibe circle around the cursor.
+      dump_once = true;
+      vibe = false;
+    }
 
   struct opt_f64 width = { 0 };
 
@@ -4253,6 +4626,7 @@ main (i32 argc, char **argv)
       .gesture_end = android_gesture_end
     };
     android_ui_init (s.renderer, &ui_host);
+    android_ui_set_vibe (vibe);
   }
 #endif
 
@@ -4270,6 +4644,7 @@ main (i32 argc, char **argv)
   orbit_cache.valid = false;
   mpfr_inits2 (FLOAT_PREC, orbit_cache.c_re, orbit_cache.c_im, (mpfr_ptr)NULL);
   view_state_init (&keyframe_view);
+  view_state_init (&keyframe_view_prev);
 
   s.sectors = SDL_GetCPUCount ();
 
@@ -4285,6 +4660,7 @@ main (i32 argc, char **argv)
   gpu_vibe_image = image_create (s.w, s.h);
 
   keyframe_image = image_create (s.w, s.h);
+  keyframe_image_prev = image_create (s.w, s.h);
 
   orbit_init (&reference_orbit);
   pa_init (&pa_table);
@@ -4312,6 +4688,12 @@ main (i32 argc, char **argv)
 
   if (getenv ("MANDEX_NO_AUTO"))
     auto_iter = false;
+
+#ifdef __ANDROID__
+  /* The touch toolbar has no manual iteration buttons: iter_max is always
+     driven by the adaptive probe, so no env var or shortcut can freeze it. */
+  auto_iter = true;
+#endif
 
   if (auto_frames > 0)
     {
@@ -4489,7 +4871,14 @@ main (i32 argc, char **argv)
                     keyframe_image = image_create (s.w, s.h);
                   }
 
+                if (keyframe_image_prev)
+                  {
+                    image_destroy (keyframe_image_prev);
+                    keyframe_image_prev = image_create (s.w, s.h);
+                  }
+
                 has_keyframe = false;
+                has_keyframe_prev = false;
 
                 free (works);
 
@@ -4542,7 +4931,19 @@ main (i32 argc, char **argv)
       if (vibe)
         {
           i32 mx, my;
+#ifdef __ANDROID__
+          /* No hardware cursor: the automatic vibe zoom follows the virtual
+             trackpad cursor (also where the render circle is anchored). */
+          android_ui_last_zoom_anchor (&mx, &my);
+
+          if (mx < 0 || my < 0)
+            {
+              mx = s.w / 2;
+              my = s.h / 2;
+            }
+#else
           SDL_GetMouseState (&mx, &my);
+#endif
           const f64 sx = mx - s.w / 2.0;
           const f64 sy = my - s.h / 2.0;
 
@@ -4727,7 +5128,23 @@ main (i32 argc, char **argv)
 
           if (has_keyframe && can_reuse_keyframe (&keyframe_view, v))
             {
-              warp_keyframe (&keyframe_view, v);
+              f64 a = 0.0;
+              const struct image *src_b = NULL;
+              const struct view_state *kvb = NULL;
+
+              if (has_keyframe_prev && keyframe_blend_frames > 0)
+                {
+                  const usize since = render_index - keyframe_render_index;
+
+                  if (since > 0 && since < (usize) keyframe_blend_frames)
+                    {
+                      a = 1.0 - (f64) since / (f64) keyframe_blend_frames;
+                      src_b = keyframe_image_prev;
+                      kvb = &keyframe_view_prev;
+                    }
+                }
+
+              warp_image (keyframe_image, &keyframe_view, src_b, kvb, v, a);
               video_frame_pending = true;
               keyframe_pending = false;
             }
@@ -4832,13 +5249,33 @@ main (i32 argc, char **argv)
               // whose mantissa left [0.5,1)) is folded back into mantissa*2^exp.
               scene_renormalise_width (s.scene);
 
+#ifdef __ANDROID__
+              /* Zoom past 1e5: stop treating a wrapped reference as a cycle. */
+              period_auto_off = scene_log2_width (s.scene)
+                                < PERIOD_AUTO_OFF_LOG2W;
+#endif
+
               s.pan_x = 0.0L;
               s.pan_y = 0.0L;
               s.scale = 1.0L;
 
               {
                 i32 mx, my;
+
+#ifdef __ANDROID__
+                /* There is no cursor on touch screens.  Anchor the expanding
+                   render circle at the last gesture point (pinch midpoint,
+                   pan finger or tap), defaulting to the view centre. */
+                android_ui_last_zoom_anchor (&mx, &my);
+
+                if (mx < 0 || my < 0)
+                  {
+                    mx = s.w / 2;
+                    my = s.h / 2;
+                  }
+#else
                 SDL_GetMouseState (&mx, &my);
+#endif
 
                 if (mx < 0) mx = 0;
                 if (mx >= s.w) mx = s.w - 1;
@@ -5094,7 +5531,7 @@ main (i32 argc, char **argv)
                                 ? reference_orbit.flat_im : NULL;
                   gv.delta_c_re = delta_c_re;
                   gv.delta_c_im = delta_c_im;
-                  gv.period_tol = period_tol;
+                  gv.period_tol = period_enabled () ? period_tol : 0.0;
 
                   gpu_job_args.view = gv;
                   gpu_job_args.generation = s.work_generation;
@@ -5155,7 +5592,7 @@ main (i32 argc, char **argv)
                                 ? reference_orbit.flat_im : NULL;
                   gv.delta_c_re = delta_c_re;
                   gv.delta_c_im = delta_c_im;
-                  gv.period_tol = period_tol;
+                  gv.period_tol = period_enabled () ? period_tol : 0.0;
 
                   gpu_vibe_job_args.view = gv;
                   gpu_vibe_job_args.generation = s.work_generation;
@@ -5266,6 +5703,31 @@ main (i32 argc, char **argv)
       // Write a completed video frame.
       if (rendering_video && video_frame_pending && s.phase == PHASE_IDLE)
         {
+          // Capture the fresh keyframe before it is replaced, then show the
+          // extrapolated previous keyframe for the first frame of the segment.
+          // A 3x keyframe warp loses resolution, so sharpness falls through a
+          // segment and would snap back at the next render; starting from the
+          // previous keyframe turns that step into a short focus pull.
+          if (keyframe_pending)
+            {
+              if (has_keyframe)
+                {
+                  image_copy (keyframe_image, keyframe_image_prev);
+                  view_state_copy (&keyframe_view_prev, &keyframe_view);
+                  has_keyframe_prev = true;
+                }
+
+              image_copy (s.image, keyframe_image);
+              view_state_copy (&keyframe_view, &recorded_views[render_index]);
+              has_keyframe = true;
+              keyframe_pending = false;
+              keyframe_render_index = render_index;
+
+              if (has_keyframe_prev && keyframe_blend_frames > 0)
+                warp_image (keyframe_image_prev, &keyframe_view_prev,
+                            NULL, NULL, &recorded_views[render_index], 0.0);
+            }
+
           if (ffmpeg_pipe)
             {
               for (i32 y = 0; y < s.image->h; ++y)
@@ -5279,15 +5741,6 @@ main (i32 argc, char **argv)
                   }
 
               fflush (ffmpeg_pipe);
-            }
-
-          if (keyframe_pending)
-            {
-              image_copy (s.image, keyframe_image);
-              view_state_copy (&keyframe_view, &recorded_views[render_index]);
-              has_keyframe = true;
-              keyframe_pending = false;
-              keyframe_render_index = render_index;
             }
 
           dump_ppm ();
@@ -5441,7 +5894,7 @@ main (i32 argc, char **argv)
           y++;
 
           write_tl (y++, "Bailout: %.1f", s.scene->bailout);
-          write_tl (y++, "Period: %s (%.0e, ./,)", period_tol > 1e-61 ? "on" : "off", period_tol);
+          write_tl (y++, "Period: %s (%.0e, ./,)", period_enabled () ? "on" : "off", period_tol);
 
           y++;
 
@@ -5601,6 +6054,7 @@ main (i32 argc, char **argv)
 
   recorded_views_free ();
   view_state_clear (&keyframe_view);
+  view_state_clear (&keyframe_view_prev);
 
   terminate ();
 
@@ -5611,6 +6065,9 @@ main (i32 argc, char **argv)
 
   if (keyframe_image)
     image_destroy (keyframe_image);
+
+  if (keyframe_image_prev)
+    image_destroy (keyframe_image_prev);
 
   if (gpu_vibe_image)
     image_destroy (gpu_vibe_image);

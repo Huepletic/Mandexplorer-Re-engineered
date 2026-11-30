@@ -797,6 +797,29 @@ generate_reverse_views (const char *start_path, const struct scene *target,
   const u64 n_floor = fmax ((u64) 4096, target->iter_per_color * 16);
   const u64 n_deep_c = fmax (n_deep, n_floor);
 
+  // Deep floor (opt-in).  The centre is target-anchored from very early, so the
+  // target's boundary is already in view long before the width reaches the
+  // target.  A frame whose iter_max is below that boundary's escape iteration
+  // is painted solid interior -- the flat band.  Once the view is `deep_ramp`
+  // of the way down, lift N to `n_deep_c * deep_floor` so it is above the
+  // escape.  Disabled by default (no change to other trajectories).
+  f64 deep_ramp = 0.0;
+  f64 deep_floor = 0.5;
+  {
+    const char *r = getenv ("MANDEX_DEEP_RAMP");
+    if (r)
+      {
+        const double v = atof (r);
+        if (v > 0.0) deep_ramp = v;
+      }
+    const char *f = getenv ("MANDEX_DEEP_FLOOR");
+    if (f)
+      {
+        const double v = atof (f);
+        if (v > 0.0) deep_floor = v;
+      }
+  }
+
   s.work_generation = atomic_load (&s.generation);
 
   for (usize i = 0; i < frames; ++i)
@@ -861,6 +884,13 @@ generate_reverse_views (const char *start_path, const struct scene *target,
       u64 n = (u64) ((f64) n_floor
                      * pow ((f64) n_deep_c / (f64) n_floor, frac));
       if (n < n_floor) n = n_floor;
+
+      if (deep_ramp > 0.0 && frac >= deep_ramp)
+        {
+          const u64 floor_n = (u64) ((f64) n_deep_c * deep_floor);
+          if (n < floor_n) n = floor_n;
+        }
+
       if (n > MAX_ITER_MAX) n = MAX_ITER_MAX;
 
       // Safety net: raise the schedule if pixels still move at that N.  The

@@ -364,6 +364,20 @@ static struct view_state keyframe_view_prev;
 static bool has_keyframe_prev = false;
 static i32 keyframe_blend_frames = 6;
 
+// Keyframe pipeline (RFF-2.0's reference walk is O(iter_max) and serial, so it
+// sits in front of every deep keyframe's pixel render).  While the current
+// keyframe renders its pixels, walk the reference of the *predicted* next
+// keyframe on a dedicated thread.  A wrong guess only wastes that thread: the
+// view and iter_max are compared before adoption, so the output cannot change.
+// MANDEX_KEYFRAME_PREFETCH=1 enables it.
+static struct scene *prefetch_scene = NULL;
+static struct orbit prefetch_orbit;
+static usize prefetch_index = (usize) -1;
+static _Atomic bool prefetch_ready;
+static _Atomic bool prefetch_running;
+static _Atomic bool prefetch_cancel;
+static _Atomic bool orbit_prefetch_used;
+
 
 // Recording mode state.
 
@@ -612,6 +626,12 @@ start_render_phase (void)
   has_keyframe_prev = false;
   keyframe_pending = false;
   keyframe_render_index = 0;
+
+  // A prefetch from an earlier video must never be adopted here.
+  prefetch_index = (usize) -1;
+  atomic_store_explicit (&prefetch_ready, false, memory_order_relaxed);
+  atomic_store_explicit (&prefetch_cancel, true, memory_order_relaxed);
+  atomic_store_explicit (&orbit_prefetch_used, false, memory_order_relaxed);
 
   time_t raw_time;
   struct tm *time_info;
@@ -966,7 +986,8 @@ generate_reverse_views (const char *start_path, const struct scene *target,
 
 
 static bool
-can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
+keyframe_reusable (const struct view_state *kv, const struct view_state *v,
+                   usize span)
 {
   // The keyframe warp is an f64 SDL texture transform, which cannot express the
   // extended width of a deep view; deep frames always get a full render.
@@ -1006,9 +1027,31 @@ can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
 
   if (S < 1.0 / keyframe_max_mag) return false;
 
-  if (render_index - keyframe_render_index >= (usize) keyframe_max_reuse) return false;
+  if (span >= (usize) keyframe_max_reuse) return false;
 
   return true;
+}
+
+
+static bool
+can_reuse_keyframe (const struct view_state *kv, const struct view_state *v)
+{
+  return keyframe_reusable (kv, v, render_index - keyframe_render_index);
+}
+
+
+// The next keyframe is the first recorded view that cannot be warped from `kf`.
+// Same checks as the render loop, but the span is a parameter so this can look
+// ahead without touching render_index.  A wrong prediction is harmless: the
+// prefetched orbit is only adopted when its view and iter_max match exactly.
+static usize
+predict_next_keyframe (usize kf)
+{
+  for (usize j = kf + 1; j < recorded_count; ++j)
+    if (!keyframe_reusable (&recorded_views[kf], &recorded_views[j], j - kf))
+      return j;
+
+  return 0;
 }
 
 
@@ -1820,14 +1863,14 @@ apply_iter_max (u64 iter_max)
 // more than a 1e-31 view needs and makes the iteration loop dominate deep
 // renders.  Keep ~64 guard bits over the view depth plus the iteration count.
 static mpfr_prec_t
-orbit_precision (void)
+orbit_precision_for (const struct scene *sc)
 {
-  const f64 lw = scene_log2_width (s.scene);
+  const f64 lw = scene_log2_width (sc);
 
   if (!isfinite (lw))
     return FLOAT_PREC;
 
-  f64 bits = -lw + log2 ((f64) s.scene->iter_max) + 64.0;
+  f64 bits = -lw + log2 ((f64) sc->iter_max) + 64.0;
 
   if (bits < 160.0)
     bits = 160.0;
@@ -1835,6 +1878,171 @@ orbit_precision (void)
     bits = (f64) FLOAT_PREC;
 
   return (mpfr_prec_t) bits;
+}
+
+
+static mpfr_prec_t
+orbit_precision (void)
+{
+  return orbit_precision_for (s.scene);
+}
+
+
+// Generate one scene's reference orbit (shared by compute_orbit and the
+// keyframe prefetch).  The prefetch passes allow_flat = false: those frames
+// render on the CPU anyway (BLA / extended width), and the f64 mirror costs 16
+// bytes per iteration for a GPU that will not run.
+static bool
+orbit_generate_for (const struct scene *sc, struct orbit *o, bool allow_flat,
+                    orbit_cancel_fn cancel, void *cancel_arg)
+{
+  const f64 dc_log2 =
+    sc->width <= 0.0 ? -INFINITY
+    : (scene_is_deep (sc) ? scene_log2_width (sc) + log2 (0.75)
+                          : log2 (sc->width * 0.75));
+
+  return orbit_generate (o, sc->iter_max, sc->c_re, sc->c_im,
+                         orbit_precision_for (sc), dc_log2, sc->bailout,
+                         allow_flat, cancel, cancel_arg);
+}
+
+
+static void
+prefetch_scene_from_view (struct scene *sc, const struct view_state *v)
+{
+  mpfr_set (sc->c_re, v->c_re_hi, MPFR_RNDN);
+  mpfr_set (sc->c_im, v->c_im_hi, MPFR_RNDN);
+  sc->width = v->width;
+  sc->width_exp = v->width_exp;
+  sc->iter_max = v->iter_max;
+  sc->iter_per_color = v->iter_per_color;
+  sc->bailout = v->bailout;
+  sc->lx = v->lx;
+  sc->ly = v->ly;
+  sc->lz = v->lz;
+}
+
+
+static bool
+prefetch_cancelled (void *argument)
+{
+  (void) argument;
+  return atomic_load_explicit (&prefetch_cancel, memory_order_acquire);
+}
+
+
+static void *
+prefetch_main (void *argument)
+{
+  (void) argument;
+
+  const bool ok = orbit_generate_for (prefetch_scene, &prefetch_orbit, false,
+                                      prefetch_cancelled, NULL);
+
+  atomic_store_explicit (&prefetch_ready, ok, memory_order_release);
+  atomic_store_explicit (&prefetch_running, false, memory_order_release);
+
+  return NULL;
+}
+
+
+static void
+prefetch_schedule (const struct view_state *cur)
+{
+  if (getenv ("MANDEX_KEYFRAME_PREFETCH") == NULL)
+    return;
+
+  // Only where the walk is long and the GPU is off anyway (BLA / deep width):
+  // those frames render on the CPU from orbit_at().
+  if (cur->width > 1e-12 && cur->width_exp == 0)
+    return;
+
+  if (atomic_load_explicit (&prefetch_running, memory_order_acquire))
+    return;
+
+  const usize next = predict_next_keyframe (render_index);
+
+  if (next == 0 || next >= recorded_count)
+    return;
+
+  const struct view_state *nv = &recorded_views[next];
+
+  if (nv->width > 1e-12 && nv->width_exp == 0)
+    return;
+
+  if (!prefetch_scene)
+    {
+      prefetch_scene = scene_create ();
+
+      if (!prefetch_scene)
+        return;
+
+      orbit_init (&prefetch_orbit);
+    }
+
+  prefetch_scene_from_view (prefetch_scene, nv);
+  prefetch_index = next;
+
+  if (getenv ("MANDEX_REF_STATS"))
+    fprintf (stderr, "prefetch: walking reference for frame %zu (keyframe %zu)\n",
+             next, render_index);
+
+  atomic_store_explicit (&prefetch_ready, false, memory_order_relaxed);
+  atomic_store_explicit (&prefetch_cancel, false, memory_order_relaxed);
+  atomic_store_explicit (&prefetch_running, true, memory_order_relaxed);
+
+  pthread_t thread;
+
+  if (pthread_create (&thread, NULL, prefetch_main, NULL) == 0)
+    pthread_detach (thread);
+  else
+    atomic_store_explicit (&prefetch_running, false, memory_order_release);
+}
+
+
+// Adopt the prefetched orbit if it is finished and matches the scene that is
+// about to render.  The comparison is what makes a wrong prediction safe.
+static bool
+prefetch_adopt (void)
+{
+  if (!prefetch_scene)
+    return false;
+
+  if (atomic_load_explicit (&prefetch_running, memory_order_acquire))
+    return false;
+
+  if (!atomic_load_explicit (&prefetch_ready, memory_order_acquire))
+    return false;
+
+  if (prefetch_index != render_index)
+    return false;
+
+  if (mpfr_cmp (prefetch_scene->c_re, s.scene->c_re) != 0
+      || mpfr_cmp (prefetch_scene->c_im, s.scene->c_im) != 0
+      || prefetch_scene->width != s.scene->width
+      || prefetch_scene->width_exp != s.scene->width_exp
+      || prefetch_scene->iter_max != s.scene->iter_max
+      || prefetch_scene->bailout != s.scene->bailout)
+    return false;
+
+  // Move the finished orbit into the active slot and re-arm the spare.  The
+  // version must move forward: orbit_at() caches a per-thread window keyed by
+  // (owner, version), so leaving the version unchanged would let a worker reuse
+  // values from the orbit this one replaces.
+  const u64 new_version = reference_orbit.version + 1;
+
+  orbit_clear (&reference_orbit);
+  reference_orbit = prefetch_orbit;
+  reference_orbit.version = new_version;
+  orbit_init (&prefetch_orbit);
+
+  orbit_cache.valid = false;
+  atomic_store_explicit (&prefetch_ready, false, memory_order_relaxed);
+
+  if (getenv ("MANDEX_REF_STATS"))
+    fprintf (stderr, "prefetch: adopted frame %zu\n", render_index);
+
+  return true;
 }
 
 
@@ -1852,6 +2060,10 @@ compute_orbit (void *argument)
   (void)argument;
 
   orbit_cache.valid = false;
+
+  // Consume any adopted (pre-walked) reference up front, so a cancellation
+  // below cannot leave the flag set for a later, different scene.
+  const bool prefetched = atomic_exchange (&orbit_prefetch_used, false);
 
   if (s.formula == FORMULA_OMNIBROT)
     {
@@ -1873,21 +2085,24 @@ compute_orbit (void *argument)
        ? scene_log2_width (s.scene) + log2 (0.75)
        : log2 (s.scene->width * 0.75));
 
-  if (!orbit_generate (&reference_orbit, s.scene->iter_max,
-                       s.scene->c_re, s.scene->c_im, orbit_precision (),
-                       orbit_dc_log2, s.scene->bailout, orbit_flat_allowed,
-                       orbit_cancelled, NULL))
+  if (!prefetched)
     {
-      // A failed flat-mirror allocation must not stall the phase machine.
-      // Retry checkpoint-only; bail out only if the generation changed.
-      if (orbit_cancelled (NULL))
-        return;
-
       if (!orbit_generate (&reference_orbit, s.scene->iter_max,
                            s.scene->c_re, s.scene->c_im, orbit_precision (),
-                           orbit_dc_log2, s.scene->bailout, false,
+                           orbit_dc_log2, s.scene->bailout, orbit_flat_allowed,
                            orbit_cancelled, NULL))
-        return;
+        {
+          // A failed flat-mirror allocation must not stall the phase machine.
+          // Retry checkpoint-only; bail out only if the generation changed.
+          if (orbit_cancelled (NULL))
+            return;
+
+          if (!orbit_generate (&reference_orbit, s.scene->iter_max,
+                               s.scene->c_re, s.scene->c_im,
+                               orbit_precision (), orbit_dc_log2,
+                               s.scene->bailout, false, orbit_cancelled, NULL))
+            return;
+        }
     }
 
   if (pa_enabled && !scene_is_deep (s.scene))
@@ -5223,6 +5438,18 @@ main (i32 argc, char **argv)
               s.center_re = mpfr_get_d (s.scene->c_re, MPFR_RNDN);
               s.center_im = mpfr_get_d (s.scene->c_im, MPFR_RNDN);
 
+              // A reference walked during the previous keyframe's pixel render
+              // and matching this exact view lets compute_orbit skip the walk.
+              if (prefetch_adopt ())
+                atomic_store_explicit (&orbit_prefetch_used, true,
+                                       memory_order_release);
+              else if (atomic_load_explicit (&prefetch_running,
+                                             memory_order_acquire))
+                // It is not going to make it in time; do not burn a core on it
+                // while this frame renders.
+                atomic_store_explicit (&prefetch_cancel, true,
+                                       memory_order_release);
+
               // Keep adaptive iterations active while rendering video: they
               // are exactly what keeps deep frames from blowing up the
               // per-frame budget.  The fitted N below is only a starting
@@ -5230,6 +5457,10 @@ main (i32 argc, char **argv)
               s.redraw = true;
               video_frame_pending = true;
               keyframe_pending = true;
+
+              // Hide the next keyframe's O(iter_max) reference walk behind this
+              // frame's pixel render.
+              prefetch_schedule (v);
             }
         }
 

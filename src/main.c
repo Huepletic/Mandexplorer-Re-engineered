@@ -2073,6 +2073,8 @@ n_search_preview (struct scene *sc, u64 n, struct image *out)
   bla_table = preview_bla;
   s.scene = sc;
   s.work_generation = atomic_load (&s.generation);
+  s.center_re = mpfr_get_d (sc->c_re, MPFR_RNDN);
+  s.center_im = mpfr_get_d (sc->c_im, MPFR_RNDN);
   render_w = preview_w;
   render_h = preview_h;
   s.render_ss = 1;
@@ -2123,6 +2125,8 @@ n_search_preview (struct scene *sc, u64 n, struct image *out)
       }
 
   s.scene = saved_scene;
+  s.center_re = mpfr_get_d (saved_scene->c_re, MPFR_RNDN);
+  s.center_im = mpfr_get_d (saved_scene->c_im, MPFR_RNDN);
   render_w = saved_w;
   render_h = saved_h;
   s.render_ss = saved_ss;

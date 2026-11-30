@@ -562,7 +562,10 @@ gpu_init (void)
 
           clGetDeviceInfo (devs[d], CL_DEVICE_TYPE, sizeof (t), &t, NULL);
 
-          int score = (t & CL_DEVICE_TYPE_GPU) ? 2 : 1;
+          // A CPU OpenCL device (PoCL/Rusticl) runs the kernel on the same
+          // cores the native renderer already uses, only slower and without
+          // the expanding render circle.  Only accept a real GPU.
+          int score = (t & CL_DEVICE_TYPE_GPU) ? 2 : 0;
 
           if (score > best_score)
             {

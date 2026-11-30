@@ -19,13 +19,31 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
 - Insert/Delete: bailout ±. Home/End: iter_max ±. PgUp/PgDn: iter per color.
 - s: save .sce. 1/2/4/8: SSAA.
 - r: record video (press to start, press again to stop and render mp4).
-- `.` / `,`: period detection tolerance up/down (1e-61 disables → "off").
+- `.` / `,`: period detection tolerance up/down (below 1e-60 disables → "off").
 
 ## Period detection
-- Threshold in `main.c` (~line 904): `period_tol > 1e-61 && ...`. Default 1e-40. Tunable via global `period_tol`.
-- `MANDEX_PERIOD_TOL=v` overrides it (`0` disables, same as the interactive `,`
-  down to 1e-61). Used to tell a real cycle apart from a false one under
-  reference wrapping.
+- The test is a near-miss check against a snapshot of the same orbit taken at
+  iteration 1, 2, 4, 8, ... (`period` doubles). `|z_n - z_p|² < tol*(1+|z|²)`
+  used to paint interior on the *first* hit; a single lucky near-miss on a
+  boundary view therefore flattened deep frames.
+- Now a pixel needs `PERIOD_HITS` (8) hits with gaps `<= 4*period` before it is
+  painted interior. The same rule is used in the f64 path, the deep path and
+  the GPU kernel.
+- Before each render `measure_reference_period()` runs the identical test on
+  the reference orbit (capped at 1M iterations). If the reference escapes or
+  never reaches 8 persistent hits, `period_safe = false` and the pixel loops
+  skip the test entirely. This is measured per frame, not guessed from `c` or
+  the zoom depth; it removes the false flats at loose tolerances.
+- `period_enabled()` requires `period_tol >= 1e-60` (`PERIOD_MIN_TOL`); below
+  that the overlay prints "off" and both CPU and GPU paths disable the test.
+  `MANDEX_PERIOD_TOL=v` overrides it (`0` disables, same as pressing `,` past
+  1e-60). Default 1e-40.
+- Validation: user scene `c=-0.75+4.2e-3i`, `w=3.8e-2`, `N=2048` byte-identical
+  at `0`/`1e-9`/`1e-8`/`1e-40`/`1e-60`/`1e-61`; seahorse `w=1e-5`/`1e-7` at
+  `1e-8` went from 3%/86% false pixels to 0%; `b_3200` at `N=16.7M` with
+  `1e-40` is byte-identical to `period=off` (`07e669bf...`) instead of the
+  previous 100% flat `96ac31...`. A genuine interior period-3 view at
+  `w=1e-6` renders byte-identically and ~18x faster at `1e-9`.
 
 ## Vibe zoom
 - The display thread only presents the last complete texture; orbit and GPU/CPU rendering run outside it.

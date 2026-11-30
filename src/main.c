@@ -256,6 +256,20 @@ static f64 auto_sensitivity;
 static enum auto_iter_state auto_state = AUTO_HOLD;
 static f64 period_tol = 1e-40;
 
+// Set by measure_reference_period(): period detection is only allowed on a
+// frame whose own reference orbit shows a genuine, persistent cycle.  On a
+// boundary view the reference does not return to itself, so the per-pixel test
+// would fire on lucky near-misses and flatten the frame.
+static bool period_safe = true;
+
+// A false cycle is one lucky near-miss; a real attracting cycle keeps coming
+// back to the same snapshot.  Require a few hits in a bounded window before
+// painting a pixel interior.  Below 1e-60 detection is off entirely: at that
+// scale a wrapped reference at deep zoom would otherwise report a fake cycle
+// and flatten the frame.
+#define PERIOD_MIN_TOL 1e-60
+#define PERIOD_HITS 8
+
 // On touch devices a false cycle is most likely at deep zoom, where the
 // reference wraps.  Cycle detection is switched off below this view width.
 #define PERIOD_AUTO_OFF_LOG2W log2 (1e-5)
@@ -264,7 +278,7 @@ static bool period_auto_off = false;
 static bool
 period_enabled (void)
 {
-  return period_tol > 1e-61 && !period_auto_off;
+  return period_tol >= PERIOD_MIN_TOL && !period_auto_off;
 }
 
 // At deep zoom a minibrot interior is normally pure black, which looks like
@@ -1907,6 +1921,77 @@ orbit_generate_for (const struct scene *sc, struct orbit *o, bool allow_flat,
 }
 
 
+// Measure the reference orbit with the same persistence rule as the pixel
+// loops.  A real interior orbit keeps coming back to its power-of-two
+// snapshots; a boundary orbit escapes or brushes past them once.  The check is
+// capped at 1M iterations: a usable cycle shows up long before that, and a
+// reference that needs more is simply rendered without the shortcut.
+static void
+measure_reference_period (void)
+{
+  period_safe = true;
+
+  if (!period_enabled ())
+    return;
+
+  // A genuine interior orbit never escapes.  A boundary reference that
+  // eventually escapes can still pass the near-miss test on the way out, so
+  // reject it up front regardless of the measurement window.
+  if (reference_orbit.escape_iter)
+    {
+      period_safe = false;
+      return;
+    }
+
+  const u64 n = reference_orbit.ref_len ? reference_orbit.ref_len
+                                        : reference_orbit.n;
+  const u64 limit = n < 1048576 ? n : 1048576;
+
+  u64 period = 1;
+  u64 hits = 0;
+  u64 last_hit = 0;
+  f64 sre = 0.0;
+  f64 sim = 0.0;
+  bool have = false;
+
+  for (u64 i = 1; i <= limit; ++i)
+    {
+      f64 re, im;
+
+      if (!orbit_at (&reference_orbit, i, &re, &im))
+        break;
+
+      if (have)
+        {
+          const f64 dr = re - sre;
+          const f64 di = im - sim;
+
+          if (dr * dr + di * di < period_tol * (1.0 + re * re + im * im))
+            {
+              if (hits && i - last_hit > 4 * period)
+                hits = 0;
+
+              ++hits;
+              last_hit = i;
+
+              if (hits >= PERIOD_HITS)
+                return;
+            }
+        }
+
+      if (i == period)
+        {
+          sre = re;
+          sim = im;
+          have = true;
+          period *= 2;
+        }
+    }
+
+  period_safe = false;
+}
+
+
 static void
 prefetch_scene_from_view (struct scene *sc, const struct view_state *v)
 {
@@ -2104,6 +2189,10 @@ compute_orbit (void *argument)
             return;
         }
     }
+
+  // Decide once per orbit whether the per-pixel cycle test may run at all.
+  // This is measured on the reference, not guessed from c or the zoom depth.
+  measure_reference_period ();
 
   if (pa_enabled && !scene_is_deep (s.scene))
     {
@@ -2771,11 +2860,15 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
   u64 iter = 0;
   u64 iter_orbit = 0;
 
-  // Period (cycle) detection state.
+  // Period (cycle) detection state.  A hit is only trusted after several of
+  // them arrive close together: a wrapped/deep reference can come within the
+  // tolerance once by chance, but it does not keep returning to the snapshot.
   u64 period = 1;
   f64 saved_re = 0.0;
   f64 saved_im = 0.0;
   bool have_saved = false;
+  u64 period_hits = 0;
+  u64 period_last_hit = 0;
 
   f64 epsilon_re = 0.0;
   f64 epsilon_im = 0.0;
@@ -2990,16 +3083,28 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
       const f64 z_mag2 = z_re * z_re + z_im * z_im;
 
-      // Period (cycle) detection
+      // Period (cycle) detection.  Count hits instead of trusting the first
+      // one: an orbit that merely passes near an old snapshot resets the run,
+      // while a genuine attracting cycle keeps hitting it every p iterations.
       if (have_saved)
         {
           const f64 dr = z_re - saved_re;
           const f64 di = z_im - saved_im;
-          if (period_enabled () && dr * dr + di * di < period_tol * (1.0 + z_mag2))
+          if (period_enabled () && period_safe
+              && dr * dr + di * di < period_tol * (1.0 + z_mag2))
             {
-              if (nx) *nx = 0.0;
-              if (ny) *ny = 0.0;
-              return s.scene->iter_max;
+              if (period_hits && iter - period_last_hit > 4 * period)
+                period_hits = 0;
+
+              ++period_hits;
+              period_last_hit = iter;
+
+              if (period_hits >= PERIOD_HITS)
+                {
+                  if (nx) *nx = 0.0;
+                  if (ny) *ny = 0.0;
+                  return s.scene->iter_max;
+                }
             }
         }
 
@@ -3074,9 +3179,11 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
   struct dcx saved = { 0.0, 0.0, 0 };
   bool have_saved = false;
   u64 period = 1;
+  u64 period_hits = 0;
+  u64 period_last_hit = 0;
 
   const f64 log2_bailout2 = 2.0 * log2 (s.scene->bailout);
-  const bool check_period = period_enabled ();
+  const bool check_period = period_enabled () && period_safe;
   const f64 log2_tol = check_period ? log2 (period_tol) : 0.0;
 
   // Stage 6: rebase on reaching the reference end (see mandelbrot()).
@@ -3164,28 +3271,38 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
       // |z - saved|^2 needs an f64 value.
       if (check_period && have_saved)
         {
+          bool hit = false;
           const struct dcx d = dcx_sub (z1, saved);
 
           if (dcx_is_zero (d))
+            hit = true;
+          else
             {
-              if (nx) *nx = 0.0;
-              if (ny) *ny = 0.0;
-              return s.scene->iter_max;
+              const f64 ld = dcx_log2_abs (d);
+              const f64 log2_z2 = 2.0 * lz;
+
+              // log2 (1 + |z|^2)
+              const f64 log2_one_plus =
+                log2_z2 > 0.0 ? log2_z2 + log2 (1.0 + exp2 (-log2_z2))
+                              : log2 (1.0 + exp2 (log2_z2));
+
+              hit = 2.0 * ld < log2_tol + log2_one_plus;
             }
 
-          const f64 ld = dcx_log2_abs (d);
-          const f64 log2_z2 = 2.0 * lz;
-
-          // log2 (1 + |z|^2)
-          const f64 log2_one_plus =
-            log2_z2 > 0.0 ? log2_z2 + log2 (1.0 + exp2 (-log2_z2))
-                          : log2 (1.0 + exp2 (log2_z2));
-
-          if (2.0 * ld < log2_tol + log2_one_plus)
+          if (hit)
             {
-              if (nx) *nx = 0.0;
-              if (ny) *ny = 0.0;
-              return s.scene->iter_max;
+              if (period_hits && iter - period_last_hit > 4 * period)
+                period_hits = 0;
+
+              ++period_hits;
+              period_last_hit = iter;
+
+              if (period_hits >= PERIOD_HITS)
+                {
+                  if (nx) *nx = 0.0;
+                  if (ny) *ny = 0.0;
+                  return s.scene->iter_max;
+                }
             }
         }
 
@@ -5792,7 +5909,7 @@ main (i32 argc, char **argv)
                                 ? reference_orbit.flat_im : NULL;
                   gv.delta_c_re = delta_c_re;
                   gv.delta_c_im = delta_c_im;
-                  gv.period_tol = period_enabled () ? period_tol : 0.0;
+                  gv.period_tol = period_enabled () && period_safe ? period_tol : 0.0;
 
                   gpu_job_args.view = gv;
                   gpu_job_args.generation = s.work_generation;
@@ -5853,7 +5970,7 @@ main (i32 argc, char **argv)
                                 ? reference_orbit.flat_im : NULL;
                   gv.delta_c_re = delta_c_re;
                   gv.delta_c_im = delta_c_im;
-                  gv.period_tol = period_enabled () ? period_tol : 0.0;
+                  gv.period_tol = period_enabled () && period_safe ? period_tol : 0.0;
 
                   gpu_vibe_job_args.view = gv;
                   gpu_vibe_job_args.generation = s.work_generation;

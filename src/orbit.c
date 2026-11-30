@@ -1,5 +1,6 @@
 #include "orbit.h"
 #include "config.h"
+#include <gmp.h>
 
 // Debug-only (MANDEX_ORBIT_STATS): record the highest index read.  Off by
 // default so the hot orbit_at path never writes a shared field.
@@ -17,6 +18,55 @@ orbit_step (mpfr_t z_re, mpfr_t z_im, mpfr_t two, mpfr_t t, mpfr_t z_re_new,
   mpfr_mul (t, z_re, z_im, MPFR_RNDN);
   mpfr_fma (z_im, t, two, c_im, MPFR_RNDN);
   mpfr_add (z_re, z_re_new, c_re, MPFR_RNDN);
+}
+
+
+// Fixed-point (GMP integer) mirror of orbit_step (stage 8, RFF-2.0
+// fixed_point_complex).  A value is an integer scaled by 2^shift, so adding two
+// values is a plain integer add and a product is one integer multiply followed
+// by a shift.  MPFR pays per-call rounding/precision bookkeeping on top of the
+// multiply; the integers do not.  The integer part is unbounded, so this is
+// only valid while |z| stays O(1): the walk hands over to MPFR at the escape.
+//
+// The reference must stay correct at double resolution (the perturbation and
+// BLA read doubles).  shift = prec + 64 gives an absolute error of ~2^-(prec+64)
+// per step; the FPG guard bounds the error amplification by |bn| <= 2^(depth+2),
+// so the final error stays ~2^-150, far below the 2^-53 a double keeps.
+static inline f64
+fx_to_d (const mpz_t v, i32 shift)
+{
+  signed long e;
+  const f64 m = mpz_get_d_2exp (&e, v);
+  return ldexp (m, (i32) e - shift);
+}
+
+
+static inline void
+fx_to_mpfr (mpfr_t dst, const mpz_t v, i32 shift)
+{
+  mpfr_set_z (dst, v, MPFR_RNDN);
+  mpfr_div_2ui (dst, dst, (unsigned long) shift, MPFR_RNDN);
+}
+
+
+// z <- z^2 + c in fixed point, re/im -= integer scaled by 2^shift.
+static inline void
+fx_step (mpz_t re, mpz_t im, mpz_t t, mpz_t u, i32 shift,
+         const mpz_t c_re, const mpz_t c_im)
+{
+  mpz_mul (t, re, re);
+  mpz_mul (u, im, im);
+  mpz_sub (t, t, u);
+  mpz_fdiv_q_2exp (t, t, shift);
+  mpz_add (t, t, c_re);
+
+  mpz_mul (u, re, im);
+  mpz_mul_2exp (u, u, 1);
+  mpz_fdiv_q_2exp (u, u, shift);
+  mpz_add (u, u, c_im);
+
+  mpz_set (re, t);
+  mpz_set (im, u);
 }
 
 
@@ -316,6 +366,32 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
   mpfr_set_d (z_re, 0.0, MPFR_RNDN);
   mpfr_set_d (z_im, 0.0, MPFR_RNDN);
 
+  // Optional fixed-point fast path (MANDEX_ORBIT_FIXED=1).  z_re/z_im stay the
+  // authoritative MPFR value once the walk escapes; before that `fixed` routes
+  // the arithmetic through the integers.
+  const bool fixed_wanted = getenv ("MANDEX_ORBIT_FIXED") != NULL;
+  bool fixed = fixed_wanted;
+  i32 fx_shift = 0;
+  mpz_t fx_re, fx_im, fx_c_re, fx_c_im, fx_t, fx_u;
+  mpfr_t fx_conv;
+
+  if (fixed_wanted)
+    {
+      // Enough fractional bits to hold `c` exactly at prec, plus a margin for
+      // the absolute error that builds up over the walk.
+      fx_shift = (i32) prec + 64;
+
+      mpz_inits (fx_re, fx_im, fx_c_re, fx_c_im, fx_t, fx_u, (mpz_ptr) 0);
+      mpz_set_ui (fx_re, 0);
+      mpz_set_ui (fx_im, 0);
+
+      mpfr_init2 (fx_conv, prec + 80);
+      mpfr_mul_2ui (fx_conv, c_re, (unsigned long) fx_shift, MPFR_RNDN);
+      mpfr_get_z (fx_c_re, fx_conv, MPFR_RNDN);
+      mpfr_mul_2ui (fx_conv, c_im, (unsigned long) fx_shift, MPFR_RNDN);
+      mpfr_get_z (fx_c_im, fx_conv, MPFR_RNDN);
+    }
+
   // FPG state (RFF MB2ReferenceGenerator::tryUpdateAnBn).  bn = bn*2z_k + 1 is
   // the first-order derivative dZ/dc; the guard |bn|*dcMax > |z|^2 marks where
   // a linear skip from this reference stops being valid for the tile.  bn is
@@ -337,8 +413,10 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
           return false;
         }
 
-      const f64 zr = mpfr_get_d (z_re, MPFR_RNDN);
-      const f64 zi = mpfr_get_d (z_im, MPFR_RNDN);
+      const f64 zr = fixed ? fx_to_d (fx_re, fx_shift)
+                           : mpfr_get_d (z_re, MPFR_RNDN);
+      const f64 zi = fixed ? fx_to_d (fx_im, fx_shift)
+                           : mpfr_get_d (z_im, MPFR_RNDN);
 
       if (flat)
         {
@@ -349,8 +427,17 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
       if (iter % o->stride == 0)
         {
           const usize k = (usize) (iter / o->stride);
-          mpfr_set (o->re[k], z_re, MPFR_RNDN);
-          mpfr_set (o->im[k], z_im, MPFR_RNDN);
+
+          if (fixed)
+            {
+              fx_to_mpfr (o->re[k], fx_re, fx_shift);
+              fx_to_mpfr (o->im[k], fx_im, fx_shift);
+            }
+          else
+            {
+              mpfr_set (o->re[k], z_re, MPFR_RNDN);
+              mpfr_set (o->im[k], z_im, MPFR_RNDN);
+            }
         }
 
       const f64 z2 = zr * zr + zi * zi;
@@ -367,6 +454,19 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
 
           if (ref_auto && iter >= 1024)
             break;
+
+          if (fixed)
+            {
+              // The reference escapes here, so |z| grows without bound and the
+              // fixed-point integer part would grow with it.  Hand the rest of
+              // the walk to MPFR: past the escape the values are never read by
+              // the pixels, but ref_len still spans them.
+              mpfr_set_z (z_re, fx_re, MPFR_RNDN);
+              mpfr_div_2ui (z_re, z_re, (unsigned long) fx_shift, MPFR_RNDN);
+              mpfr_set_z (z_im, fx_im, MPFR_RNDN);
+              mpfr_div_2ui (z_im, z_im, (unsigned long) fx_shift, MPFR_RNDN);
+              fixed = false;
+            }
         }
 
       if (iter > 0)
@@ -451,7 +551,16 @@ orbit_generate (struct orbit *o, u64 n, const mpfr_t c_re, const mpfr_t c_im,
             }
         }
 
-      orbit_step (z_re, z_im, two, t, z_re_new, c_re, c_im);
+      if (fixed)
+        fx_step (fx_re, fx_im, fx_t, fx_u, fx_shift, fx_c_re, fx_c_im);
+      else
+        orbit_step (z_re, z_im, two, t, z_re_new, c_re, c_im);
+    }
+
+  if (fixed_wanted)
+    {
+      mpz_clears (fx_re, fx_im, fx_c_re, fx_c_im, fx_t, fx_u, (mpz_ptr) 0);
+      mpfr_clear (fx_conv);
     }
 
   mpfr_clears (two, z_re, z_im, z_re_new, t, (mpfr_ptr) NULL);

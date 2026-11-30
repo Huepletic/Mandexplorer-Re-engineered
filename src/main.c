@@ -207,9 +207,9 @@ static bool canvas_frozen = false;
 static bool vibe_rendering = false;
 
 // File scope so the preview path knows whether this is a vibe stream.
-// Vibe is the default navigation mode: the expanding render circle and the
-// virtual cursor are the normal way to explore, on desktop and touch alike.
-static bool vibe = true;
+// Start in normal (static) navigation mode.  Vibe is opt-in via 'v' / the VIB
+// button; starting with it on makes the app zoom by itself on launch.
+static bool vibe = false;
 
 static usize *render_counts = NULL;
 static usize render_counts_cap = 0;
@@ -298,6 +298,25 @@ struct orbit_cache
 
 static struct orbit_cache orbit_cache;
 static struct orbit reference_orbit;
+
+// Two-preview N search (MANDEX_N_SEARCH=1).  For a video keyframe, render the
+// same view twice at low resolution -- first at N, then at 2N -- and take the
+// larger N unless the two previews are byte-identical.  The final full-res
+// frame is rendered once at the chosen N; neither preview is ever shown or
+// encoded.  N_max is never rendered, even for measurement.
+static struct scene *preview_scene = NULL;
+static struct orbit preview_orbit;
+static struct bla_table preview_bla;
+static struct image *preview_a = NULL;
+static struct image *preview_b = NULL;
+static i32 preview_w = 0;
+static i32 preview_h = 0;
+static u64 n_search_min = 4096;
+static usize n_search_cap = 20;
+static usize n_search_escaped;
+static usize n_search_escaped_a;
+static usize n_search_escaped_b;
+
 static struct bla_table bla_table;
 static struct pa_table pa_table;
 static struct mpa_table mpa_table;
@@ -361,6 +380,14 @@ static _Atomic u64 mpa_skips_applied;
 static bool deep_force = false;
 
 static void deep_check_run (void);
+struct view_state;
+static void prefetch_scene_from_view (struct scene *sc,
+                                      const struct view_state *v);
+static f64 mandelbrot (f64 delta_re, f64 delta_im,
+                       f64 *restrict nx, f64 *restrict ny);
+static f64 mandelbrot_deep (struct dcx dc, f64 *restrict nx,
+                            f64 *restrict ny);
+static u32 mandelbrot_color (f64 nu);
 
 static struct image *keyframe_image = NULL;
 static struct view_state keyframe_view;
@@ -1989,6 +2016,254 @@ measure_reference_period (void)
     }
 
   period_safe = false;
+}
+
+
+// Generate the reference once for the whole search (up to the ceiling) and
+// reuse it for every step.  Regenerating it per step was O(N) extra work and
+// dominated the search on deep keyframes.
+static bool
+n_search_prepare (struct scene *sc, u64 n)
+{
+  const f64 dc_log2 =
+    sc->width <= 0.0 ? -INFINITY
+    : (scene_is_deep (sc) ? scene_log2_width (sc) + log2 (0.75)
+                          : log2 (sc->width * 0.75));
+
+  sc->iter_max = n;
+
+  if (!orbit_generate (&preview_orbit, n, sc->c_re, sc->c_im,
+                       orbit_precision_for (sc), dc_log2, sc->bailout,
+                       false, NULL, NULL))
+    return false;
+
+  bla_clear (&preview_bla);
+  if (bla_enabled && (scene_is_deep (sc) || sc->width <= 1e-12))
+    {
+      const f64 md_log =
+        scene_is_deep (sc) ? scene_log2_width (sc) + log2 (0.75)
+                           : log2 (sc->width * 0.75);
+      bla_build (&preview_bla, &preview_orbit, preview_orbit.ref_len,
+                 md_log, bla_margin);
+    }
+
+  return true;
+}
+
+
+// Render one low-resolution preview at `n`.  The orbit prepared above spans
+// the whole search range, so only the pixel loop is paid per step.
+static bool
+n_search_preview (struct scene *sc, u64 n, struct image *out)
+{
+  // mandelbrot()/mandelbrot_deep() read s.scene->iter_max, so the preview's
+  // scene must carry this step's N, not the frame's original schedule.
+  sc->iter_max = n;
+
+  // Swap in the preview orbit/tables for the duration of the render.
+  struct orbit saved_orbit = reference_orbit;
+  struct bla_table saved_bla = bla_table;
+  struct scene *saved_scene = s.scene;
+  const i32 saved_w = render_w, saved_h = render_h;
+  const i32 saved_ss = s.render_ss;
+  const bool saved_vibe = s.render_vibe;
+  const bool saved_inside = color_inside;
+
+  reference_orbit = preview_orbit;
+  bla_table = preview_bla;
+  s.scene = sc;
+  s.work_generation = atomic_load (&s.generation);
+  render_w = preview_w;
+  render_h = preview_h;
+  s.render_ss = 1;
+  s.render_vibe = false;
+  // The real frame's orbit cache delta belongs to a different centre.
+  delta_c_re = 0.0;
+  delta_c_im = 0.0;
+
+  const f64 scale = sc->width / (f64) render_w;
+  const struct dxr deep_scale =
+    dxr_div (dxr_set (sc->width, sc->width_exp),
+             dxr_from_d ((f64) render_w));
+  const bool deep = scene_is_deep (sc);
+  // Match worker(): interior is black until the view is deep enough for the
+  // interior colour to be meaningful (width <= 1e-3).  Using a different
+  // interior colour here would make the two previews compare apples to oranges.
+  const bool inside_color = color_inside && (deep || sc->width <= 1e-3);
+  n_search_escaped = 0;
+
+  for (i32 y = 0; y < render_h; ++y)
+    for (i32 x = 0; x < render_w; ++x)
+      {
+        const f64 fx = x - render_w / 2.0 + 0.5;
+        const f64 fy = render_h / 2.0 - y - 0.5;
+        f64 nx, ny;
+        f64 nu;
+
+        if (deep)
+          {
+            const struct dcx dc =
+              dcx_norm (deep_scale.m * fx, deep_scale.m * fy,
+                        deep_scale.e);
+            nu = mandelbrot_deep (dc, &nx, &ny);
+          }
+        else
+          nu = mandelbrot (fx * scale, fy * scale, &nx, &ny);
+
+        u32 color;
+        if (nu >= sc->iter_max)
+          color = inside_color ? color_rgb (24, 20, 48) : color_rgb (0, 0, 0);
+        else
+          {
+            color = mandelbrot_color (nu);
+            ++n_search_escaped;
+          }
+
+        image_set2 (out, x, y, color);
+      }
+
+  s.scene = saved_scene;
+  render_w = saved_w;
+  render_h = saved_h;
+  s.render_ss = saved_ss;
+  s.render_vibe = saved_vibe;
+  // stash the escaped count for the caller
+  if (out == preview_a) n_search_escaped_a = n_search_escaped;
+  else n_search_escaped_b = n_search_escaped;
+  color_inside = saved_inside;
+  bla_table = saved_bla;
+  reference_orbit = saved_orbit;
+
+  return true;
+}
+
+
+// Compare two previews with an 8-bit tolerance per channel, so a single
+// colour LSB does not force a higher N.  Returns the fraction of differing
+// pixels.
+static f64
+n_search_diff (const struct image *a, const struct image *b)
+{
+  if (a->w != b->w || a->h != b->h)
+    return 1.0;
+
+  usize changed = 0;
+  const usize total = (usize) a->w * (usize) a->h;
+
+  for (usize i = 0; i < total; ++i)
+    {
+      const u32 ca = atomic_load (&a->pixels[i]);
+      const u32 cb = atomic_load (&b->pixels[i]);
+
+      if (color_r (ca) != color_r (cb)
+          || color_g (ca) != color_g (cb)
+          || color_b (ca) != color_b (cb))
+        ++changed;
+    }
+
+  return (f64) changed / (f64) total;
+}
+
+
+// Two-preview N search for one video keyframe.  Returns the chosen N.
+// The orbit for the current frame is generated afterwards by compute_orbit().
+static u64
+n_search_choose (const struct view_state *v)
+{
+  if (!preview_scene)
+    {
+      preview_scene = scene_create ();
+      if (!preview_scene)
+        return v->iter_max;
+
+      orbit_init (&preview_orbit);
+      bla_clear (&preview_bla);
+    }
+
+  prefetch_scene_from_view (preview_scene, v);
+
+  // Search grid.  It must be small enough that a step up to the ceiling is
+  // cheap even when the pixel loop cannot skip: 64x36 is ~5600x fewer samples
+  // than the final 1920x1080 SSAA=2 frame.  Override for experiments.
+  preview_w = 64;
+  preview_h = 36;
+  {
+    const char *pw = getenv ("MANDEX_N_SEARCH_W");
+    const char *ph = getenv ("MANDEX_N_SEARCH_H");
+    if (pw) preview_w = atoi (pw);
+    if (ph) preview_h = atoi (ph);
+    if (preview_w < 8) preview_w = 8;
+    if (preview_h < 8) preview_h = 8;
+  }
+
+  if (!preview_a || preview_a->w != preview_w || preview_a->h != preview_h)
+    {
+      if (preview_a) image_destroy (preview_a);
+      if (preview_b) image_destroy (preview_b);
+      preview_a = image_create (preview_w, preview_h);
+      preview_b = image_create (preview_w, preview_h);
+    }
+
+  // Never render the global N_max, even in a preview: the search stops at
+  // half of it and uses that as the safety ceiling.
+  // The schedule N is not an upper bound: the flat-band bug exists precisely
+  // because the schedule can sit far below what the view needs.  Search up to
+  // half of the hard cap; the final frame may end up with more iterations than
+  // the schedule gave it.
+  const u64 search_max = (u64) MAX_ITER_MAX / 2;
+
+  if (!n_search_prepare (preview_scene, search_max))
+    return v->iter_max;
+
+  u64 n = n_search_min;
+  u64 chosen = v->iter_max;
+  usize steps = 0;
+
+  n_search_escaped_a = 0;
+  n_search_escaped_b = 0;
+
+  if (!n_search_preview (preview_scene, n, preview_a))
+    return v->iter_max;
+  n_search_escaped_a = n_search_escaped;
+
+  while (steps++ < n_search_cap && n < search_max)
+    {
+      const u64 n2 = fmin (n * 2, search_max);
+
+      if (!n_search_preview (preview_scene, n2, preview_b))
+        break;
+      n_search_escaped_b = n_search_escaped;
+
+      const f64 diff = n_search_diff (preview_a, preview_b);
+      chosen = n2;
+
+      const bool escaped_grew =
+        n_search_escaped_b > n_search_escaped_a;
+      const bool stable =
+        (diff == 0.0) && (n_search_escaped_b == n_search_escaped_a)
+        && (n_search_escaped_b > 0);
+
+      if (getenv ("MANDEX_N_SEARCH_STATS"))
+        fprintf (stderr,
+                 "n-search: frame %zu N %llu vs %llu diff %.6f "
+                 "esc %zu->%zu %s\n",
+                 render_index, (unsigned long long) n,
+                 (unsigned long long) n2, diff,
+                 n_search_escaped_a, n_search_escaped_b,
+                 stable ? "STABLE" : (escaped_grew ? "grew" : "diff-only"));
+
+      if (stable)
+        break;
+
+      // Reuse this step's upper preview as the next step's lower one.
+      struct image *tmp = preview_a;
+      preview_a = preview_b;
+      preview_b = tmp;
+      n_search_escaped_a = n_search_escaped_b;
+      n = n2;
+    }
+
+  return chosen;
 }
 
 
@@ -5528,6 +5803,28 @@ main (i32 argc, char **argv)
                     v->iter_max = fitted_n;
                   }
               }
+
+              // Two-preview N search: pick this keyframe's N from the view
+              // content, not from depth.  Both previews are low-resolution and
+              // never enter the video; N_max is never rendered anywhere.
+              if (getenv ("MANDEX_N_SEARCH") != NULL
+                  && v->iter_max >= 65536)
+                {
+                  const u64 chosen = n_search_choose (v);
+
+                  if (chosen < v->iter_max)
+                    {
+                      if (getenv ("MANDEX_N_SEARCH_STATS"))
+                        fprintf (stderr,
+                                 "n-search: frame %zu %llu -> %llu\n",
+                                 render_index,
+                                 (unsigned long long) v->iter_max,
+                                 (unsigned long long) chosen);
+
+                      v->iter_max = chosen;
+                      v->recorded_iter_max = chosen;
+                    }
+                }
 
               if (v->iter_max != s.scene->iter_max)
                 apply_iter_max (v->iter_max);

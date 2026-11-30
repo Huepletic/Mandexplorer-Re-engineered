@@ -382,6 +382,35 @@ C/SDL2 Mandelbrot explorer. Single binary built from `src/*.c`.
   `--preview` so the half-res render still has detail).
 - Never use preview output as final output: it invents detail.
 
+## Reference-orbit speed (stage 8)
+- The reference walk is O(iter_max) and single-threaded: ~0.71 µs/iteration on
+  the VPS, i.e. ~13 s for a 16.7M-iteration reference, and it sits in front of
+  every deep keyframe's pixel render. Per iteration `orbit_generate` runs five
+  MPFR ops (`orbit_step`) at `orbit_precision()` (~390 bits for a 1e-91 view),
+  two `mpfr_get_d`, and the FPG guard.
+- **Fixed-point walk** (`src/orbit.c`): `MANDEX_ORBIT_FIXED=1` keeps z as a GMP
+  integer scaled by 2^(prec+64) and does z²+c with three `mpz_mul` + a shift
+  (RFF-2.0's `fixed_point_complex`), dropping MPFR's per-call rounding/precision
+  overhead. The absolute error per step is ~2^-(prec+64); the FPG guard bounds
+  the amplification by |bn| <= 2^(depth+2), so what the doubles see stays
+  ~2^-150, far below 2^-53. The integer part is unbounded, so the walk hands
+  over to MPFR at the escape (where |z| starts growing without bound); past the
+  escape the values are never read but ref_len still spans them, so pixels are
+  unchanged. Validated byte-identical (default; deep 20261126_091423 at 48×27,
+  iter 2M; and a scene that escapes mid-walk): 19.7 s → 12.8 s (1.54×).
+- **Keyframe pipeline** (`src/main.c`): `MANDEX_KEYFRAME_PREFETCH=1` walks the
+  reference of the *predicted* next keyframe on a dedicated thread while the
+  current keyframe renders its pixels, so the walk leaves the critical path.
+  The prediction reuses the render loop's reuse test (`keyframe_reusable`, with
+  the span passed in); a wrong guess is harmless because the orbit is adopted
+  only when the view centre, width, `iter_max` and `bailout` match the scene
+  about to render. Adoption must bump `reference_orbit.version`: `orbit_at`'s
+  per-thread window is keyed by owner+version, so an unchanged version reads the
+  replaced orbit's values. The prefetch passes `allow_flat=false` (those frames
+  render on the CPU anyway, and the GPU mirror is 16 bytes/iteration), which
+  also lowers the video render's peak memory. A prefetch still running at the
+  next keyframe is cancelled. Validated byte-identical (framemd5 of the mp4).
+
 ## Notes
 - `terminate()` called before state changes requiring recompute.
 - `apply_iter_max()` reallocates orbit buffers.

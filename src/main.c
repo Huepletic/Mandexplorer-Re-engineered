@@ -2192,8 +2192,8 @@ n_search_choose (const struct view_state *v)
   // Search grid.  It must be small enough that a step up to the ceiling is
   // cheap even when the pixel loop cannot skip: 64x36 is ~5600x fewer samples
   // than the final 1920x1080 SSAA=2 frame.  Override for experiments.
-  preview_w = 256;
-  preview_h = 144;
+  preview_w = 144;
+  preview_h = 81;
   {
     const char *pw = getenv ("MANDEX_N_SEARCH_W");
     const char *ph = getenv ("MANDEX_N_SEARCH_H");

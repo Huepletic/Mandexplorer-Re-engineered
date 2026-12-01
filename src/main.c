@@ -2402,7 +2402,12 @@ prefetch_adopt (void)
     return false;
 
   if (prefetch_index != render_index)
-    return false;
+    {
+      if (getenv ("MANDEX_REF_STATS"))
+        fprintf (stderr, "prefetch: skip frame %zu (index %zu vs %zu)\n",
+                 render_index, prefetch_index, render_index);
+      return false;
+    }
 
   if (mpfr_cmp (prefetch_scene->c_re, s.scene->c_re) != 0
       || mpfr_cmp (prefetch_scene->c_im, s.scene->c_im) != 0

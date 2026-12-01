@@ -2410,7 +2410,16 @@ prefetch_adopt (void)
       || prefetch_scene->width_exp != s.scene->width_exp
       || prefetch_scene->iter_max != s.scene->iter_max
       || prefetch_scene->bailout != s.scene->bailout)
-    return false;
+    {
+      if (getenv ("MANDEX_REF_STATS"))
+        fprintf (stderr,
+                 "prefetch: skip frame %zu (iter %llu vs %llu, w %g vs %g)\n",
+                 render_index,
+                 (unsigned long long) prefetch_scene->iter_max,
+                 (unsigned long long) s.scene->iter_max,
+                 prefetch_scene->width, s.scene->width);
+      return false;
+    }
 
   // Move the finished orbit into the active slot and re-arm the spare.  The
   // version must move forward: orbit_at() caches a per-thread window keyed by

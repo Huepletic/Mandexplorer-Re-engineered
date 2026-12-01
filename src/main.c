@@ -313,6 +313,8 @@ static i32 preview_w = 0;
 static i32 preview_h = 0;
 static u64 n_search_min = 4096;
 static usize n_search_cap = 20;
+static u64 n_search_prev = 0;
+static f64 n_search_factor = 1.5;
 static usize n_search_escaped;
 static usize n_search_escaped_a;
 static usize n_search_escaped_b;
@@ -2199,6 +2201,10 @@ n_search_choose (const struct view_state *v)
     if (preview_w < 8) preview_w = 8;
     if (preview_h < 8) preview_h = 8;
   }
+  {
+    const char *f = getenv ("MANDEX_N_SEARCH_FACTOR");
+    if (f) { f64 v = atof (f); if (v > 1.01 && v < 8.0) n_search_factor = v; }
+  }
 
   if (!preview_a || preview_a->w != preview_w || preview_a->h != preview_h)
     {
@@ -2219,8 +2225,17 @@ n_search_choose (const struct view_state *v)
   if (!n_search_prepare (preview_scene, search_max))
     return v->iter_max;
 
-  u64 n = n_search_min;
+  // Start from the schedule N, never below it: a lower start lets the search
+  // "stabilise" at a tiny N and throw away the schedule's depth.  Also never
+  // below the previous keyframe's chosen N (N only grows along a zoom-in).
+  u64 start_n = v->iter_max;
+  if (start_n < n_search_min) start_n = n_search_min;
+  if (n_search_prev > start_n) start_n = n_search_prev;
+  if (start_n > search_max) start_n = search_max;
+
+  u64 n = start_n;
   u64 chosen = v->iter_max;
+  if (chosen < start_n) chosen = start_n;
   usize steps = 0;
 
   n_search_escaped_a = 0;
@@ -2232,7 +2247,10 @@ n_search_choose (const struct view_state *v)
 
   while (steps++ < n_search_cap && n < search_max)
     {
-      const u64 n2 = fmin (n * 2, search_max);
+      u64 n2 = (u64) ((f64) n * n_search_factor);
+      if (n2 <= n) n2 = n + 1;
+      if (n2 > search_max) n2 = search_max;
+      if (n2 == n) break;
 
       if (!n_search_preview (preview_scene, n2, preview_b))
         break;
@@ -2240,6 +2258,7 @@ n_search_choose (const struct view_state *v)
 
       const f64 diff = n_search_diff (preview_a, preview_b);
       chosen = n2;
+      if (chosen < v->iter_max) chosen = v->iter_max;
 
       const bool escaped_grew =
         n_search_escaped_b > n_search_escaped_a;
@@ -2267,6 +2286,8 @@ n_search_choose (const struct view_state *v)
       n = n2;
     }
 
+  if (chosen < v->iter_max) chosen = v->iter_max;
+  n_search_prev = chosen;
   return chosen;
 }
 

@@ -2393,7 +2393,11 @@ static bool
 prefetch_adopt (void)
 {
   if (!prefetch_scene)
-    return false;
+    {
+      if (getenv ("MANDEX_REF_STATS"))
+        fprintf (stderr, "prefetch: no scene (frame %zu)\n", render_index);
+      return false;
+    }
 
   if (atomic_load_explicit (&prefetch_running, memory_order_acquire))
     return false;

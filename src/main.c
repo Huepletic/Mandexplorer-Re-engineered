@@ -2339,6 +2339,10 @@ prefetch_schedule (const struct view_state *cur)
   if (getenv ("MANDEX_KEYFRAME_PREFETCH") == NULL)
     return;
 
+  if (getenv ("MANDEX_REF_STATS"))
+    fprintf (stderr, "prefetch_schedule: frame %zu width %.3g exp %d\n",
+             render_index, cur->width, cur->width_exp);
+
   // Only where the walk is long and the GPU is off anyway (BLA / deep width):
   // those frames render on the CPU from orbit_at().
   if (cur->width > 1e-12 && cur->width_exp == 0)

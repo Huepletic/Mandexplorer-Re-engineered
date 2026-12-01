@@ -2219,9 +2219,21 @@ n_search_choose (const struct view_state *v)
   // half of it and uses that as the safety ceiling.
   // The schedule N is not an upper bound: the flat-band bug exists precisely
   // because the schedule can sit far below what the view needs.  Search up to
-  // half of the hard cap; the final frame may end up with more iterations than
-  // the schedule gave it.
-  const u64 search_max = (u64) MAX_ITER_MAX / 2;
+  // half of the hard cap on deep frames; on shallow frames a 4x headroom over
+  // the schedule is plenty and avoids generating 16M orbits for 4096-N views.
+  u64 search_max;
+  if (v->iter_max <= 65536)
+    {
+      search_max = v->iter_max * 4;
+      if (search_max < 16384) search_max = 16384;
+      if (search_max > 262144) search_max = 262144;
+    }
+  else
+    search_max = (u64) MAX_ITER_MAX / 2;
+
+  if (n_search_prev > search_max) search_max = n_search_prev;
+  if (search_max > (u64) MAX_ITER_MAX / 2)
+    search_max = (u64) MAX_ITER_MAX / 2;
 
   if (!n_search_prepare (preview_scene, search_max))
     return v->iter_max;

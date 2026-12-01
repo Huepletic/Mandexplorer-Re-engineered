@@ -314,6 +314,7 @@ static i32 preview_h = 0;
 static u64 n_search_min = 4096;
 static usize n_search_cap = 20;
 static u64 n_search_prev = 0;
+static bool n_search_adopted = false;
 static f64 n_search_factor = 1.5;
 static usize n_search_escaped;
 static usize n_search_escaped_a;
@@ -2036,7 +2037,7 @@ n_search_prepare (struct scene *sc, u64 n)
 
   if (!orbit_generate (&preview_orbit, n, sc->c_re, sc->c_im,
                        orbit_precision_for (sc), dc_log2, sc->bailout,
-                       false, NULL, NULL))
+                       orbit_flat_allowed, NULL, NULL))
     return false;
 
   bla_clear (&preview_bla);
@@ -2288,6 +2289,7 @@ n_search_choose (const struct view_state *v)
 
   if (chosen < v->iter_max) chosen = v->iter_max;
   n_search_prev = chosen;
+  n_search_adopted = true;
   return chosen;
 }
 
@@ -2448,7 +2450,7 @@ compute_orbit (void *argument)
 
   // Consume any adopted (pre-walked) reference up front, so a cancellation
   // below cannot leave the flag set for a later, different scene.
-  const bool prefetched = atomic_exchange (&orbit_prefetch_used, false);
+  bool prefetched = atomic_exchange (&orbit_prefetch_used, false);
 
   if (s.formula == FORMULA_OMNIBROT)
     {
@@ -2469,6 +2471,34 @@ compute_orbit (void *argument)
     : (scene_is_deep (s.scene)
        ? scene_log2_width (s.scene) + log2 (0.75)
        : log2 (s.scene->width * 0.75));
+
+  if (n_search_adopted)
+    {
+      n_search_adopted = false;
+
+      if (!prefetched)
+        {
+          // Reuse the orbit the N search already generated (it spans search_max,
+          // which is >= chosen N).  Saves one full O(N) generation per keyframe.
+          orbit_invalidate (&reference_orbit);
+
+          reference_orbit = preview_orbit;
+          reference_orbit.version++;
+
+          // Detach preview_orbit's storage so the next search regenerates it.
+          memset (&preview_orbit, 0, sizeof (preview_orbit));
+          orbit_init (&preview_orbit);
+
+          prefetched = true;
+        }
+      else
+        {
+          // Prefetch already supplied an orbit; discard the preview's copy.
+          orbit_invalidate (&preview_orbit);
+          memset (&preview_orbit, 0, sizeof (preview_orbit));
+          orbit_init (&preview_orbit);
+        }
+    }
 
   if (!prefetched)
     {

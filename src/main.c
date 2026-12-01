@@ -2339,6 +2339,12 @@ prefetch_schedule (const struct view_state *cur)
   if (getenv ("MANDEX_KEYFRAME_PREFETCH") == NULL)
     return;
 
+  // Prefetch is useless with N-search: search changes N, so the prefetched
+  // orbit (generated up to the schedule N) never matches.  Skip it to avoid
+  // burning a core on a generation that will be discarded.
+  if (getenv ("MANDEX_N_SEARCH") != NULL)
+    return;
+
   if (getenv ("MANDEX_REF_STATS"))
     fprintf (stderr, "prefetch_schedule: frame %zu width %.3g exp %d\n",
              render_index, cur->width, cur->width_exp);

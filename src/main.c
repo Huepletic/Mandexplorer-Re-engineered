@@ -2372,6 +2372,19 @@ prefetch_schedule (const struct view_state *cur)
     }
 
   prefetch_scene_from_view (prefetch_scene, nv);
+
+  // Generate the orbit with headroom (4x the schedule N, capped at search_max)
+  // so it can be adopted by N-search, which generates up to search_max.
+  // Without headroom the prefetch orbit is too short whenever search raises N.
+  {
+    const u64 search_max = (u64) MAX_ITER_MAX / 2;
+    u64 plen = prefetch_scene->iter_max * 4;
+    if (plen < prefetch_scene->iter_max) plen = prefetch_scene->iter_max;
+    if (plen > search_max) plen = search_max;
+    if (plen > prefetch_scene->iter_max)
+      prefetch_scene->iter_max = plen;
+  }
+
   prefetch_index = next;
 
   if (getenv ("MANDEX_REF_STATS"))
@@ -2421,7 +2434,7 @@ prefetch_adopt (void)
       || mpfr_cmp (prefetch_scene->c_im, s.scene->c_im) != 0
       || prefetch_scene->width != s.scene->width
       || prefetch_scene->width_exp != s.scene->width_exp
-      || prefetch_scene->iter_max != s.scene->iter_max
+      || prefetch_scene->iter_max < s.scene->iter_max
       || prefetch_scene->bailout != s.scene->bailout)
     {
       if (getenv ("MANDEX_REF_STATS"))

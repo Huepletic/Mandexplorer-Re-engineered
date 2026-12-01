@@ -5833,7 +5833,7 @@ main (i32 argc, char **argv)
               // content, not from depth.  Both previews are low-resolution and
               // never enter the video; N_max is never rendered anywhere.
               if (getenv ("MANDEX_N_SEARCH") != NULL
-                  && v->iter_max >= 65536)
+                  && v->iter_max >= n_search_min)
                 {
                   const u64 chosen = n_search_choose (v);
 

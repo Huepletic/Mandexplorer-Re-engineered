@@ -2354,7 +2354,12 @@ prefetch_schedule (const struct view_state *cur)
   const usize next = predict_next_keyframe (render_index);
 
   if (next == 0 || next >= recorded_count)
-    return;
+    {
+      if (getenv ("MANDEX_REF_STATS"))
+        fprintf (stderr, "prefetch: no next keyframe (frame %zu, next %zu, total %zu)\n",
+                 render_index, next, recorded_count);
+      return;
+    }
 
   const struct view_state *nv = &recorded_views[next];
 

@@ -8,6 +8,8 @@ a_base
 a_p1
 a_p23
 a_final
+a_pgo
+a_pgo_gen
 
 # Local render / benchmark artifacts
 *.mp4

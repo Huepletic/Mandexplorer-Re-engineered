@@ -108,6 +108,7 @@ bla_clear (struct bla_table *t)
   t->offsets = NULL;
   t->counts = NULL;
   t->levels = 0;
+  t->max_valid_level = -1;
   t->entries = 0;
   t->valid = false;
 }
@@ -296,6 +297,44 @@ bla_build (struct bla_table *t, struct orbit *orbit,
       t->data[base + 15] = st[i].radius;
     }
 
+  t->max_valid_level = -1;
+
+  for (i32 l = 0; l < t->levels; ++l)
+    for (i32 k = 0; k < t->counts[l]; ++k)
+      {
+        const usize base =
+          ((usize) t->offsets[l] + (usize) k) * BLA_ENTRY_DOUBLES;
+
+        if (t->data[base + 15] > BLA_NEVER)
+          {
+            t->max_valid_level = l;
+            break;
+          }
+      }
+
+  if (getenv ("MANDEX_BLA_STATS"))
+    {
+      fprintf (stderr, "bla stats: levels %d entries %d max_valid_level %d\n",
+               t->levels, t->entries, t->max_valid_level);
+
+      for (i32 l = 0; l < t->levels; ++l)
+        {
+          i32 valid = 0;
+
+          for (i32 k = 0; k < t->counts[l]; ++k)
+            {
+              const usize base =
+                ((usize) t->offsets[l] + (usize) k) * BLA_ENTRY_DOUBLES;
+
+              if (t->data[base + 15] > BLA_NEVER)
+                ++valid;
+            }
+
+          fprintf (stderr, "bla stats: L%d count %d valid %d\n",
+                   l, t->counts[l], valid);
+        }
+    }
+
   free (st);
   t->valid = true;
 }
@@ -321,7 +360,13 @@ bla_try_skip (const struct bla_table *t, u64 ref_iter,
                        ? 0.5 * (f64) (((i64) ((bits.u >> 52) & 0x7ff) - 1023))
                        : -INFINITY;
 
-  i32 level = t->levels - 1;
+  i32 level = t->max_valid_level;
+
+  if (level >= t->levels)
+    level = t->levels - 1;
+
+  if (level < 0)
+    return false;
 
   if (unit != 0)
     {
@@ -392,7 +437,13 @@ bla_try_skip_dcx (const struct bla_table *t, u64 ref_iter,
   const u64 unit = ref_iter / BLA_BASE_STEP;
   const f64 dz_log = dcx_log2_abs (*eps);
 
-  i32 level = t->levels - 1;
+  i32 level = t->max_valid_level;
+
+  if (level >= t->levels)
+    level = t->levels - 1;
+
+  if (level < 0)
+    return false;
 
   if (unit != 0)
     {

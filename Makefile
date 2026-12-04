@@ -9,5 +9,15 @@ else
   EXTRA_LIBS :=
 endif
 
+CC = gcc
+CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O3 -pthread
+CFLAGS += -march=native -mtune=native -flto \
+          -ffp-contract=off -fno-math-errno
+LDFLAGS += -flto
+
 all:
-	gcc -std=c11 -Wall -Wextra -Wpedantic -O3 -pthread $(EXTRA_CFLAGS) -oa $(wildcard src/*.c) -lm -lSDL2 -lSDL2_ttf -lmpfr -lgmp $(EXTRA_LIBS)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -oa $(wildcard src/*.c) \
+	  $(LDFLAGS) -lm -lSDL2 -lSDL2_ttf -lmpfr -lgmp $(EXTRA_LIBS)
+
+clean:
+	rm -f a

@@ -22,6 +22,7 @@ struct bla_table
   i32 *offsets;       // BLA_MAX_LEVELS
   i32 *counts;        // BLA_MAX_LEVELS
   i32 levels;
+  i32 max_valid_level; // highest level with at least one usable entry
   i32 entries;
   f64 margin;         // log2 safety margin for the radius test
   bool valid;

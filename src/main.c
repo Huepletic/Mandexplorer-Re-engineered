@@ -193,6 +193,17 @@ static struct point *render_pixels = NULL;
 static usize render_pixel_count = 0;
 static usize render_pixels_cap = 0;
 
+// Offline video uses dynamically claimed row-major tiles instead of the
+// radial render_pixels list.  The list is only needed for the vibe progress
+// circle; video never displays it.
+static _Atomic usize video_tile_next;
+static i32 video_tile_w = 64;
+static i32 video_tile_h = 8;
+static i32 video_tiles_x = 0;
+static i32 video_tiles_y = 0;
+static usize video_tile_count = 0;
+static bool video_tiles_active = false;
+
 // True while a GPU frame is being produced by a worker.  The display must not
 // upload s.image while the GPU job is still writing it, and in vibe mode it
 // must not wait for that job either: it keeps showing the last complete frame.
@@ -608,6 +619,9 @@ static usize dump_count = 0;
 // renderer headlessly (SDL dummy driver) without the video pipeline.
 static bool dump_once = false;
 static bool dump_once_done = false;
+// Optional render diagnostics.  Off by default; counters are local to a
+// worker and printed once, never atomics per iteration.
+static bool render_stats = false;
 static usize auto_frames = 0;
 
 
@@ -3212,6 +3226,26 @@ auto_iter_update (u64 render_ms, bool vibe)
 }
 
 
+static inline bool
+orbit_read (const struct orbit *o, const f64 *flat_re, const f64 *flat_im,
+            u64 j, f64 *re, f64 *im)
+{
+  // The orbit is valid for the whole render phase: orbit_generate() finishes
+  // before workers are queued, and terminate() waits for them before the
+  // orbit is invalidated.  This fast path therefore skips orbit_at()'s
+  // `valid` check; it also does not update o->max_read, so
+  // MANDEX_ORBIT_STATS underreports reads while the flat mirror exists.
+  if (flat_re && flat_im && j <= o->n)
+    {
+      *re = flat_re[j];
+      *im = flat_im[j];
+      return true;
+    }
+
+  return orbit_at ((struct orbit *) o, j, re, im);
+}
+
+
 f64
 mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 {
@@ -3273,16 +3307,32 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
   const u64 ref_len = reference_orbit.ref_len ? reference_orbit.ref_len
                                               : s.scene->iter_max;
 
-  while (iter < s.scene->iter_max)
+  // Hot-loop invariants: these cannot change while a pixel is in flight.
+  const u64 iter_max = s.scene->iter_max;
+  const f64 *flat_re = reference_orbit.flat_re;
+  const f64 *flat_im = reference_orbit.flat_im;
+  const bool check_period = period_enabled () && period_safe;
+  const bool mpa_on = mpa_table.valid;
+  const bool pa_on = pa_table.valid;
+  const bool bla_on = bla_table.valid;
+  const i32 gen = s.work_generation;
+
+  // Z_{iter_orbit} from the previous ordinary step.  Reused instead of
+  // calling orbit_at() twice per iteration.
+  f64 cur_re = 0.0;
+  f64 cur_im = 0.0;
+  bool cur_valid = false;
+
+  while (iter < iter_max)
     {
-      if (s.work_generation != atomic_load (&s.generation))
+      if ((iter & 255u) == 0u && gen != atomic_load (&s.generation))
         return 0.0;
 
       u64 span = 0;
 
       // Stage 4: multi-periodic approximation.  One entry can cover a whole
       // period (far longer than BLA's dyadic span), so it is tried first.
-      if (mpa_table.valid)
+      if (mpa_on)
         {
           f64 pe_re, pe_im, pd_re, pd_im;
 
@@ -3291,7 +3341,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                             deriv_re, deriv_im,
                             delta_re, delta_im,
                             &pe_re, &pe_im, &pd_re, &pd_im, &span)
-              && span > 0 && iter + span <= s.scene->iter_max
+              && span > 0 && iter + span <= iter_max
               && iter_orbit + span <= ref_len)
             {
               epsilon_re = pe_re;
@@ -3304,7 +3354,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
               f64 rr, ri;
 
-              if (!orbit_at (&reference_orbit, iter_orbit, &rr, &ri))
+              if (!orbit_read (&reference_orbit, flat_re, flat_im, iter_orbit, &rr, &ri))
                 return 0.0;
 
               const f64 zr = rr + epsilon_re;
@@ -3329,6 +3379,13 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                   epsilon_re = zr;
                   epsilon_im = zi;
                   iter_orbit = 0;
+                  cur_valid = false;
+                }
+              else
+                {
+                  cur_re = rr;
+                  cur_im = ri;
+                  cur_valid = true;
                 }
 
               continue;
@@ -3337,7 +3394,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
       // Stage 3: first-order PA skips from the reference start.  It is tried
       // before BLA because a single period can cover far more than 32 steps.
-      if (pa_table.valid)
+      if (pa_on)
         {
           f64 pe_re, pe_im, pd_re, pd_im;
 
@@ -3345,7 +3402,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                            epsilon_re, epsilon_im,
                            delta_re, delta_im, deriv_re, deriv_im,
                            &pe_re, &pe_im, &pd_re, &pd_im, &span)
-              && span > 0 && iter + span <= s.scene->iter_max
+              && span > 0 && iter + span <= iter_max
               && iter_orbit + span <= ref_len)
             {
               epsilon_re = pe_re;
@@ -3358,7 +3415,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
               f64 rr, ri;
 
-              if (!orbit_at (&reference_orbit, iter_orbit, &rr, &ri))
+              if (!orbit_read (&reference_orbit, flat_re, flat_im, iter_orbit, &rr, &ri))
                 return 0.0;
 
               const f64 zr = rr + epsilon_re;
@@ -3383,16 +3440,23 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                   epsilon_re = zr;
                   epsilon_im = zi;
                   iter_orbit = 0;
+                  cur_valid = false;
+                }
+              else
+                {
+                  cur_re = rr;
+                  cur_im = ri;
+                  cur_valid = true;
                 }
 
               continue;
             }
         }
 
-      if (bla_table.valid
+      if (bla_on
           && iter_orbit % BLA_BASE_STEP == 0
           && iter_orbit + BLA_BASE_STEP <= ref_len
-          && iter + BLA_BASE_STEP <= s.scene->iter_max
+          && iter + BLA_BASE_STEP <= iter_max
           && bla_try_skip (&bla_table, iter_orbit,
                            &epsilon_re, &epsilon_im, &deriv_re, &deriv_im,
                            delta_re, delta_im, ref_len, &span))
@@ -3402,7 +3466,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
 
           f64 rr, ri;
 
-          if (!orbit_at (&reference_orbit, iter_orbit, &rr, &ri))
+          if (!orbit_read (&reference_orbit, flat_re, flat_im, iter_orbit, &rr, &ri))
             return 0.0;
 
           const f64 zr = rr + epsilon_re;
@@ -3427,19 +3491,31 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
               epsilon_re = zr;
               epsilon_im = zi;
               iter_orbit = 0;
+              cur_valid = false;
+            }
+          else
+            {
+              cur_re = rr;
+              cur_im = ri;
+              cur_valid = true;
             }
 
           continue;
         }
 
-      f64 r_re;
-      f64 r_im;
+      if (!cur_valid)
+        {
+          if (!orbit_read (&reference_orbit, flat_re, flat_im,
+                           iter_orbit, &cur_re, &cur_im))
+            return 0.0;
+          cur_valid = true;
+        }
+
+      const f64 r_re = cur_re;
+      const f64 r_im = cur_im;
 
       f64 z_re;
       f64 z_im;
-
-      if (!orbit_at (&reference_orbit, iter_orbit, &r_re, &r_im))
-        return 0.0;
 
       z_re = r_re + epsilon_re;
       z_im = r_im + epsilon_im;
@@ -3463,23 +3539,26 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
       epsilon_re = lin_re + quad_re + delta_re;
       epsilon_im = lin_im + quad_im + delta_im;
 
-      if (!orbit_at (&reference_orbit, iter_orbit + 1, &r_re, &r_im))
+      f64 next_re;
+      f64 next_im;
+
+      if (!orbit_read (&reference_orbit, flat_re, flat_im,
+                       iter_orbit + 1, &next_re, &next_im))
         return 0.0;
 
-      z_re = r_re + epsilon_re;
-      z_im = r_im + epsilon_im;
+      z_re = next_re + epsilon_re;
+      z_im = next_im + epsilon_im;
 
       const f64 z_mag2 = z_re * z_re + z_im * z_im;
 
       // Period (cycle) detection.  Count hits instead of trusting the first
       // one: an orbit that merely passes near an old snapshot resets the run,
       // while a genuine attracting cycle keeps hitting it every p iterations.
-      if (have_saved)
+      if (check_period && have_saved)
         {
           const f64 dr = z_re - saved_re;
           const f64 di = z_im - saved_im;
-          if (period_enabled () && period_safe
-              && dr * dr + di * di < period_tol * (1.0 + z_mag2))
+          if (dr * dr + di * di < period_tol * (1.0 + z_mag2))
             {
               if (period_hits && iter - period_last_hit > 4 * period)
                 period_hits = 0;
@@ -3491,18 +3570,18 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                 {
                   if (nx) *nx = 0.0;
                   if (ny) *ny = 0.0;
-                  return s.scene->iter_max;
+                  return iter_max;
                 }
             }
         }
 
-      if (iter + 1 == period)
+      if (check_period && iter + 1 == period)
         {
           saved_re = z_re;
           saved_im = z_im;
           have_saved = true;
           period *= 2;
-          if (period > s.scene->iter_max) period = s.scene->iter_max;
+          if (period > iter_max) period = iter_max;
         }
 
       // TODO: Bailout
@@ -3531,6 +3610,13 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
           epsilon_re = z_re;
           epsilon_im = z_im;
           iter_orbit = 0;
+          cur_valid = false;
+        }
+      else
+        {
+          cur_re = next_re;
+          cur_im = next_im;
+          cur_valid = true;
         }
     }
 
@@ -3542,7 +3628,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
   if (ny)
     *ny = 0.0;
 
-  return s.scene->iter_max;
+  return iter_max;
 }
 
 
@@ -3926,6 +4012,61 @@ struct work
 };
 
 
+static void
+render_one_pixel (i32 x, i32 y, struct image *target, bool deep,
+                  const struct dxr *deep_scale, f64 scale,
+                  bool inside_color, f64 sample, i32 samples)
+{
+  u64 r = 0, g = 0, b = 0;
+
+  for (i32 sy = 0; sy < s.render_ss; ++sy)
+    for (i32 sx = 0; sx < s.render_ss; ++sx)
+      {
+        const f64 fx = x - render_w / 2.0 + (sx + 0.5) * sample;
+        const f64 fy = render_h / 2.0 - y - (sy + 0.5) * sample;
+
+        f64 nx, ny;
+        f64 nu;
+
+        if (deep)
+          {
+            const struct dcx dc =
+              dcx_norm (deep_scale->m * fx, deep_scale->m * fy,
+                        deep_scale->e);
+            nu = mandelbrot_deep (dc, &nx, &ny);
+          }
+        else
+          {
+            const f64 dx = fx * scale;
+            const f64 dy = fy * scale;
+            nu = mandelbrot (dx, dy, &nx, &ny);
+          }
+
+        if (nu >= s.scene->iter_max)
+          {
+            if (inside_color)
+              {
+                r += 24;
+                g += 20;
+                b += 48;
+              }
+
+            continue;
+          }
+
+        const u32 color = mandelbrot_color (nu);
+
+        const f64 shade = mandelbrot_shade (nx, ny);
+
+        r += color_r (color) * shade;
+        g += color_g (color) * shade;
+        b += color_b (color) * shade;
+      }
+
+  image_set2 (target, x, y, color_rgb (r / samples, g / samples, b / samples));
+}
+
+
 void
 worker (void *argument)
 {
@@ -3947,6 +4088,45 @@ worker (void *argument)
   struct image *target =
     (preview_active () && preview_div > 1) ? preview_render_image : s.image;
 
+  if (video_tiles_active)
+    {
+      const usize total_tiles = video_tile_count;
+      usize tiles_taken = 0;
+
+      for (;;)
+        {
+          const usize t = atomic_fetch_add (&video_tile_next, 1);
+
+          if (t >= total_tiles)
+            break;
+
+          ++tiles_taken;
+
+          if (s.work_generation != atomic_load (&s.generation))
+            return;
+
+          const i32 tx = (i32) (t % (usize) video_tiles_x) * video_tile_w;
+          const i32 ty = (i32) (t / (usize) video_tiles_x) * video_tile_h;
+          const i32 x1 = imin (tx + video_tile_w, render_w);
+          const i32 y1 = imin (ty + video_tile_h, render_h);
+
+          for (i32 y = ty; y < y1; ++y)
+            for (i32 x = tx; x < x1; ++x)
+              render_one_pixel (x, y, target, deep, &deep_scale, scale,
+                                inside_color, sample, samples);
+
+          atomic_fetch_add (&render_items_done,
+                            (usize) (x1 - tx) * (usize) (y1 - ty));
+        }
+
+      if (render_stats)
+        fprintf (stderr, "render stats: worker %zu tiles %zu\n",
+                 (usize) work->offset, tiles_taken);
+
+      atomic_fetch_add (&s.tiles_done, 1);
+      return;
+    }
+
   const usize offset = work->offset;
   const usize stride = work->stride;
   const usize total = render_pixel_count;
@@ -3962,56 +4142,8 @@ worker (void *argument)
       const i32 x = render_pixels[i].x;
       const i32 y = render_pixels[i].y;
 
-      u64 r = 0, g = 0, b = 0;
-
-      for (i32 sy = 0; sy < s.render_ss; ++sy)
-        for (i32 sx = 0; sx < s.render_ss; ++sx)
-          {
-            if (s.work_generation != atomic_load (&s.generation))
-              return;
-
-            const f64 fx = x - render_w / 2.0 + (sx + 0.5) * sample;
-            const f64 fy = render_h / 2.0 - y - (sy + 0.5) * sample;
-
-            f64 nx, ny;
-            f64 nu;
-
-            if (deep)
-              {
-                const struct dcx dc =
-                  dcx_norm (deep_scale.m * fx, deep_scale.m * fy,
-                            deep_scale.e);
-                nu = mandelbrot_deep (dc, &nx, &ny);
-              }
-            else
-              {
-                const f64 dx = fx * scale;
-                const f64 dy = fy * scale;
-                nu = mandelbrot (dx, dy, &nx, &ny);
-              }
-
-            if (nu >= s.scene->iter_max)
-              {
-                if (inside_color)
-                  {
-                    r += 24;
-                    g += 20;
-                    b += 48;
-                  }
-
-                continue;
-              }
-
-            const u32 color = mandelbrot_color (nu);
-
-            const f64 shade = mandelbrot_shade (nx, ny);
-
-            r += color_r (color) * shade;
-            g += color_g (color) * shade;
-            b += color_b (color) * shade;
-          }
-
-      image_set2 (target, x, y, color_rgb (r / samples, g / samples, b / samples));
+      render_one_pixel (x, y, target, deep, &deep_scale, scale,
+                        inside_color, sample, samples);
 
       atomic_fetch_add (&render_items_done, 1);
     }
@@ -4812,6 +4944,8 @@ main (i32 argc, char **argv)
       dump_once = true;
       vibe = false;
     }
+
+  render_stats = getenv ("MANDEX_RENDER_STATS") != NULL;
 
   struct opt_f64 width = { 0 };
 
@@ -6220,76 +6354,103 @@ main (i32 argc, char **argv)
               // so CPU rendering fills the image in expanding rings (circles)
               // around the cursor with no square-tile artefacts.  The GPU
               // kernel walks its own 2D grid, so this work is skipped there.
+              video_tiles_active = false;
+
               if (!use_gpu)
                 {
                   render_pixel_count = (usize) render_w * (usize) render_h;
 
-                  if (render_pixel_count > render_pixels_cap)
+                  if (rendering_video && !vibe)
                     {
-                      free (render_pixels);
-                      render_pixels = malloc (render_pixel_count * sizeof (struct point));
-                      render_pixels_cap = render_pixels ? render_pixel_count : 0;
+                      video_tiles_active = true;
+                      video_tile_w = 64;
+                      video_tile_h = 8;
+                      video_tiles_x =
+                        (render_w + video_tile_w - 1) / video_tile_w;
+                      video_tiles_y =
+                        (render_h + video_tile_h - 1) / video_tile_h;
+                      video_tile_count =
+                        (usize) video_tiles_x * (usize) video_tiles_y;
+                      atomic_store (&video_tile_next, 0);
+                      atomic_store (&render_items_done, 0);
+
+                      if (render_stats)
+                        fprintf (stderr,
+                                 "render stats: video tiles %dx%d px,"
+                                 " grid %dx%d, %zu tiles, %d workers\n",
+                                 video_tile_w, video_tile_h,
+                                 video_tiles_x, video_tiles_y,
+                                 video_tile_count, n_tiles ());
                     }
-
-                  if (render_pixels)
+                  else
                     {
-                      i32 maxr2 = 0;
-                      const i32 mcx =
-                        preview_active () ? s.mouse_cx / preview_div : s.mouse_cx;
-                      const i32 mcy =
-                        preview_active () ? s.mouse_cy / preview_div : s.mouse_cy;
-                      const i32 dxs[2] = { mcx, render_w - 1 - mcx };
-                      const i32 dys[2] = { mcy, render_h - 1 - mcy };
-
-                      for (i32 i = 0; i < 2; ++i)
-                        for (i32 j = 0; j < 2; ++j)
-                          {
-                            const i32 r2 = dxs[i] * dxs[i] + dys[j] * dys[j];
-                            if (r2 > maxr2) maxr2 = r2;
-                          }
-
-                      if ((usize)maxr2 + 1 > render_counts_cap)
+                      if (render_pixel_count > render_pixels_cap)
                         {
-                          free (render_counts);
-                          render_counts = calloc ((usize)maxr2 + 1, sizeof (usize));
-                          render_counts_cap = render_counts ? (usize)maxr2 + 1 : 0;
+                          free (render_pixels);
+                          render_pixels = malloc (render_pixel_count * sizeof (struct point));
+                          render_pixels_cap = render_pixels ? render_pixel_count : 0;
                         }
 
-                      if (render_counts)
+                      if (render_pixels)
                         {
-                          memset (render_counts, 0, ((usize)maxr2 + 1) * sizeof (usize));
+                          i32 maxr2 = 0;
+                          const i32 mcx =
+                            preview_active () ? s.mouse_cx / preview_div : s.mouse_cx;
+                          const i32 mcy =
+                            preview_active () ? s.mouse_cy / preview_div : s.mouse_cy;
+                          const i32 dxs[2] = { mcx, render_w - 1 - mcx };
+                          const i32 dys[2] = { mcy, render_h - 1 - mcy };
 
-                          for (i32 y = 0; y < render_h; ++y)
-                            for (i32 x = 0; x < render_w; ++x)
+                          for (i32 i = 0; i < 2; ++i)
+                            for (i32 j = 0; j < 2; ++j)
                               {
-                                const i32 dx = x - mcx;
-                                const i32 dy = y - mcy;
-                                const i32 r2 = dx * dx + dy * dy;
-                                render_counts[r2]++;
+                                const i32 r2 = dxs[i] * dxs[i] + dys[j] * dys[j];
+                                if (r2 > maxr2) maxr2 = r2;
                               }
 
-                          usize sum = 0;
-                          for (i32 r = 0; r <= maxr2; ++r)
+                          if ((usize)maxr2 + 1 > render_counts_cap)
                             {
-                              const usize c = render_counts[r];
-                              render_counts[r] = sum;
-                              sum += c;
+                              free (render_counts);
+                              render_counts = calloc ((usize)maxr2 + 1, sizeof (usize));
+                              render_counts_cap = render_counts ? (usize)maxr2 + 1 : 0;
                             }
 
-                          for (i32 y = 0; y < render_h; ++y)
-                            for (i32 x = 0; x < render_w; ++x)
-                              {
-                                const i32 dx = x - mcx;
-                                const i32 dy = y - mcy;
-                                const i32 r2 = dx * dx + dy * dy;
+                          if (render_counts)
+                            {
+                              memset (render_counts, 0, ((usize)maxr2 + 1) * sizeof (usize));
 
-                                render_pixels[render_counts[r2]].x = x;
-                                render_pixels[render_counts[r2]].y = y;
-                                render_pixels[render_counts[r2]].r2 = (f64)r2;
-                                render_counts[r2]++;
-                              }
+                              for (i32 y = 0; y < render_h; ++y)
+                                for (i32 x = 0; x < render_w; ++x)
+                                  {
+                                    const i32 dx = x - mcx;
+                                    const i32 dy = y - mcy;
+                                    const i32 r2 = dx * dx + dy * dy;
+                                    render_counts[r2]++;
+                                  }
 
-                          atomic_store (&render_items_done, 0);
+                              usize sum = 0;
+                              for (i32 r = 0; r <= maxr2; ++r)
+                                {
+                                  const usize c = render_counts[r];
+                                  render_counts[r] = sum;
+                                  sum += c;
+                                }
+
+                              for (i32 y = 0; y < render_h; ++y)
+                                for (i32 x = 0; x < render_w; ++x)
+                                  {
+                                    const i32 dx = x - mcx;
+                                    const i32 dy = y - mcy;
+                                    const i32 r2 = dx * dx + dy * dy;
+
+                                    render_pixels[render_counts[r2]].x = x;
+                                    render_pixels[render_counts[r2]].y = y;
+                                    render_pixels[render_counts[r2]].r2 = (f64)r2;
+                                    render_counts[r2]++;
+                                  }
+
+                              atomic_store (&render_items_done, 0);
+                            }
                         }
                     }
                 }

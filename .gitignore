@@ -4,6 +4,10 @@ a_bla
 a_bla_lto
 a_nocl
 a_preview
+a_base
+a_p1
+a_p23
+a_final
 
 # Local render / benchmark artifacts
 *.mp4

@@ -675,6 +675,38 @@ start_render_phase (void)
     }
 
   render_index = 0;
+
+  // Resume/splice support: MANDEX_VIDEO_START=N writes the MP4 starting at
+  // trajectory frame N.  The first written frame is rendered as a fresh
+  // keyframe, so the new segment is self-contained and can be concatenated
+  // with an earlier segment that ended at frame N.  The full trajectory is
+  // still generated, so frame N is the same view as in an uninterrupted run.
+  {
+    const char *start = getenv ("MANDEX_VIDEO_START");
+
+    if (start && *start)
+      {
+        char *end = NULL;
+        const unsigned long long n = strtoull (start, &end, 10);
+
+        if (end && *end == '\0')
+          {
+            if (n >= recorded_count)
+              {
+                fprintf (stderr,
+                         "MANDEX_VIDEO_START=%llu is past the last frame (%zu);"
+                         " starting at the last frame\n",
+                         n, recorded_count);
+                render_index = recorded_count ? recorded_count - 1 : 0;
+              }
+            else
+              render_index = (usize) n;
+          }
+        else
+          fprintf (stderr, "Ignoring invalid MANDEX_VIDEO_START='%s'\n", start);
+      }
+  }
+
   video_frame_pending = false;
   has_keyframe = false;
   has_keyframe_prev = false;
@@ -715,8 +747,8 @@ start_render_phase (void)
     }
   else
     {
-      printf ("Rendering %zu recorded frames to '%s'\n",
-              recorded_count, video_path);
+      printf ("Rendering %zu recorded frames to '%s' (from frame %zu)\n",
+              recorded_count - render_index, video_path, render_index);
     }
 
   if (getenv ("MANDEX_DUMP_VIEWS"))
@@ -6015,8 +6047,13 @@ main (i32 argc, char **argv)
           && s.phase == PHASE_IDLE)
         {
           struct view_state *v = &recorded_views[render_index];
+          const bool reuse = has_keyframe && can_reuse_keyframe (&keyframe_view, v);
 
-          if (has_keyframe && can_reuse_keyframe (&keyframe_view, v))
+          if (getenv ("MANDEX_VIDEO_TRACE"))
+            fprintf (stderr, "video trace: frame %zu %s\n", render_index,
+                     reuse ? "warp" : "full");
+
+          if (reuse)
             {
               f64 a = 0.0;
               const struct image *src_b = NULL;

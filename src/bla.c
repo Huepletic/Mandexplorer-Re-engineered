@@ -11,15 +11,50 @@ struct h
 static struct h
 hnorm (f64 x, f64 y, i32 e)
 {
-  const f64 m = fmax (fabs (x), fabs (y));
+  const f64 ax = fabs (x);
+  const f64 ay = fabs (y);
+  f64 m = ax > ay ? ax : ay;
 
-  if (m == 0.0 || !isfinite (m))
+  // Match fmax() when the second operand is NaN (the first wins otherwise).
+  if (m != m)
+    m = ax;
+
+  union { f64 d; u64 u; } mb;
+  mb.d = m;
+  const u64 exp_field = (mb.u >> 52) & 0x7ff;
+
+  if (exp_field == 0)
+    {
+      if (m == 0.0)
+        return (struct h) { 0.0, 0.0, 0 };
+
+      // Subnormal: frexp/ldexp still handle the exponent exactly.
+      i32 shift;
+
+      frexp (m, &shift);
+
+      const f64 sc = ldexp (1.0, -shift);
+
+      return (struct h) { x * sc, y * sc, e + shift };
+    }
+
+  if (exp_field == 0x7ff)
     return (struct h) { 0.0, 0.0, 0 };
 
-  i32 shift;
+  if (exp_field < 2045)
+    {
+      // m is normal and 2^-shift is still normal: build the scaling factor
+      // directly.  It is the same double ldexp(1.0, -shift) would return.
+      union { u64 u; f64 d; } sb;
 
-  frexp (m, &shift);
+      sb.u = (u64) (2045u - exp_field) << 52;
 
+      return (struct h) { x * sb.d, y * sb.d,
+                          e + (i32) exp_field - 1022 };
+    }
+
+  // Within a few binades of the top of the f64 range the scale is subnormal.
+  const i32 shift = (i32) exp_field - 1022;
   const f64 sc = ldexp (1.0, -shift);
 
   return (struct h) { x * sc, y * sc, e + shift };
@@ -29,6 +64,17 @@ static struct h
 hmul (struct h a, struct h b)
 {
   return hnorm (a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x, a.e + b.e);
+}
+
+static f64
+hpow2 (i32 d)
+{
+  // Exact 2^d for the small |d| used by hadd (|d| <= 80).
+  union { u64 u; f64 d; } b;
+
+  b.u = (u64) (1023 + d) << 52;
+
+  return b.d;
 }
 
 static struct h
@@ -50,11 +96,11 @@ hadd (struct h a, struct h b)
 
   if (d >= 0)
     {
-      const f64 sc = ldexp (1.0, -d);
+      const f64 sc = hpow2 (-d);
       return hnorm (a.x + b.x * sc, a.y + b.y * sc, a.e);
     }
 
-  const f64 sc = ldexp (1.0, d);
+  const f64 sc = hpow2 (d);
   return hnorm (a.x * sc + b.x, a.y * sc + b.y, b.e);
 }
 

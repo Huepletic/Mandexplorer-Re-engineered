@@ -229,10 +229,6 @@ static usize render_counts_cap = 0;
 // render_pixels in stride order, so the number of finished work items is also
 // the length of the rendered prefix when sorted by distance from the mouse.
 static _Atomic usize render_items_done;
-// How many of those pixels never escaped at the current iter_max.  A circle
-// that is almost entirely interior means N is too low, not that the view is
-// settled -- grow N and restart instead of waiting for a full frame.
-static _Atomic usize interior_items_done;
 
 
 // Probe snapshot.  It is filled when a render starts and is only read by the
@@ -5552,6 +5548,16 @@ main (i32 argc, char **argv)
 
   s.ss = 1;
 
+  // Diagnostic override for headless single-frame benchmarks that need the
+  // same 2x2 SSAA as the video path.  The video path still forces s.ss = 2.
+  if (getenv ("MANDEX_SS"))
+    {
+      const long v = strtol (getenv ("MANDEX_SS"), NULL, 10);
+
+      if (v >= 1 && v <= 8)
+        s.ss = (i32) v;
+    }
+
   s.pan_x = 0.0L;
   s.pan_y = 0.0L;
   s.scale = 1.0L;
@@ -6562,6 +6568,32 @@ main (i32 argc, char **argv)
           break;
 
         case PHASE_COMPUTE_IMAGE:
+          // MANDEX_PROGRESS: periodic stderr progress for long single-frame
+          // renders.  Purely diagnostic; disabled by default and never read
+          // by the render itself.
+          {
+            static int progress_enabled = -1;
+            static u64 progress_last_ms;
+
+            if (progress_enabled < 0)
+              progress_enabled = getenv ("MANDEX_PROGRESS") != NULL;
+
+            if (progress_enabled)
+              {
+                const u64 now = SDL_GetTicks ();
+
+                if (now - progress_last_ms >= 5000)
+                  {
+                    progress_last_ms = now;
+                    fprintf (stderr,
+                             "progress: tiles %zu/%zu items %zu/%zu\n",
+                             (usize) s.tiles_done, (usize) n_tiles (),
+                             (usize) atomic_load (&render_items_done),
+                             render_pixel_count);
+                  }
+              }
+          }
+
           if (s.tiles_done == n_tiles ())
             {
               compute_image_total = SDL_GetTicks () - compute_image_start;

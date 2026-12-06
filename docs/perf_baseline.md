@@ -1,10 +1,11 @@
 # Baseline и результаты фаз 1–3c
 
-Дата: 2026-12-05. Хост: AMD Ryzen 9 5950X, в контейнере `nproc=6`.
+Дата: 2026-12-05/06. Хост: AMD Ryzen 9 5950X, в контейнере `nproc=6`.
 Все замеры — в worktree `/root/mandexplorer-perf`; живой рендер
-(`PID 100642`) на время приёмочных замеров заморожен через cgroup freezer
-(`cgroup.freeze=1`), после — разморожен. Часть ранних быстрых прогонов
-делалась без заморозки; это отмечено отдельно.
+(`PID 100642`, part 1) на время приёмочных замеров заморожен через cgroup
+freezer (`cgroup.freeze=1`), после — разморожен. Часть ранних быстрых
+прогонов делалась без заморозки; это отмечено отдельно. 2026-12-05 part 1
+закрыт на 3246 кадрах, part 2 идёт на `a_p3c_resume` (см. «Resume/splice»).
 
 Headless-замеры выполнялись с `SDL_VIDEODRIVER=dummy` и
 `SDL_AUDIODRIVER=dummy`. Без dummy SDL/llvmpipe создаёт окно 640×480
@@ -22,6 +23,7 @@ Headless-замеры выполнялись с `SDL_VIDEODRIVER=dummy` и
 | `a_basep` | `a_base` + диагностика `MANDEX_PROGRESS`/`MANDEX_SS` | `73264430455363eb993974f5ebaef758d0dae9e06d5b1000e8463ecf599021bd` |
 | `a_p23p` | `a_p23` + диагностика `MANDEX_PROGRESS`/`MANDEX_SS` | `e706206c91951d2b82e3da1d925035b259f3c08483883ca31080f3bbfc2652d3` |
 | `a_p3c` | `a_p23p` + 3c: BLA `struct h` без libm | `11fabdc21bba97759479e277fb8ed189daa1186842c9e6d8fe73062254b53cfa` |
+| `a_p3c_resume` | `a_p3c` + `MANDEX_VIDEO_START`/`MANDEX_VIDEO_TRACE` | `39526b7d40dfd7b4888f65d1b86abf290512cd8c9a98f31a5414f735b77c22ee` |
 | `a_spec` | экспериментальный BLA-only цикл (3b, отклонён) | `2b218605756995423c4bd6ebd36c1f8ef734641ce56747de01ba5029a4417ce1` |
 
 `a_p23` собран с `MANDEX_RENDER_STATS`/`MANDEX_BLA_STATS`; при выключенных
@@ -31,6 +33,9 @@ Headless-замеры выполнялись с `SDL_VIDEODRIVER=dummy` и
 `a_p3c` — текущий исходник с 3c; PPM не меняется (full N 96×54
 `5d256f1d…`). После замеров в диагностический `fprintf` добавлено только
 приведение `n_tiles()` к `usize`; на PPM оно не влияет.
+`a_p3c_resume` — тот же `a_p3c` плюс `MANDEX_VIDEO_START`; при `start=0`
+4-кадровый видео-тест даёт прежние SHA, то есть поведение по умолчанию не
+меняется. Именно он работает на part 2.
 
 ## Сцены
 
@@ -99,7 +104,8 @@ PPM всех девяти прогонов каждой сцены побито�
 `-w 1920 -h 1080 --no-gpu --palette palettes/big.pal`,
 `MANDEX_SS=2 MANDEX_PERIOD_TOL=0 MANDEX_NO_AUTO=1
 MANDEX_ORBIT_FIXED=1 MANDEX_PROGRESS=1`, `timeout -s INT 90`.
-Live-рендер `100642` заморожен на время обоих прогонов, после разморожен.
+Live-рендер `100642` (part 1, исторический PID) заморожен на время обоих
+прогонов, после разморожен.
 Считаются завершённые элементы `render_items_done` (пиксели; SSAA-сэмплы
 внутри элемента).
 
@@ -149,10 +155,10 @@ Live-рендер `100642` заморожен на время обоих про�
 
 ## Квота CPU live-рендера
 
-Cgroup live-рендера:
+Part 1 (исторический `PID 100642`) жил в cgroup
 `/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/100642/cgroup)`.
 `cpu.max` был `200000 100000` (2 CPU), поднят до `500000 100000` (5 CPU).
-Замеры:
+Замеры part 1:
 
 | Режим | CPU | `nr_throttled` за 5 с | Примечание |
 |---|---:|---:|---|
@@ -160,9 +166,17 @@ Cgroup live-рендера:
 | 5 CPU | ~5.01 | 50 периодов / 5 с | рендер сразу упёрся в квоту |
 
 Это операционная настройка, не изменение кода или параметров рендера.
-Проверка: `cat "$p/cpu.max"`;
-`grep -E 'nr_throttled|throttled_usec' "$p/cpu.stat"`;
-`grep frozen "$p/cgroup.events"` (после замеров должно быть `frozen 0`).
+Part 2 запущен так же на 5 CPU, но через systemd-scope:
+
+```bash
+unit=zrender2-render.scope
+systemctl show "$unit" -p CPUQuotaPerSecUSec   # CPUQuotaPerSecUSec=5s
+cg=$(systemctl show -p ControlGroup --value "$unit")
+p="/sys/fs/cgroup$cg"
+cat "$p/cpu.max"                                # 500000 100000
+grep -E 'nr_throttled|throttled_usec' "$p/cpu.stat"
+grep frozen "$p/cgroup.events"                  # после замеров frozen 0
+```
 
 ## Фаза 3b: специализированный BLA-only цикл — отклонена
 
@@ -353,6 +367,61 @@ eb00ae33… 0003
 разных кадрах; неравномерность — из-за разной стоимости тайлов, не из-за
 простоя).
 
+## Resume/splice (2026-12-05/06)
+
+Live-рендер не умел продолжать с произвольного кадра: `--reverse-video`
+всегда начинал с 0. К моменту остановки part 1 содержал 3246 кадров
+(индексы 0..3245); терять их при переходе на `a_p3c` было не нужно.
+Добавлен `MANDEX_VIDEO_START=N` (`src/main.c`, commit `a17921f`):
+траектория генерируется на все 11437 кадров, но MP4 начинается с кадра N,
+и первый записанный кадр рендерится полным keyframe, а не warp'ом. Поэтому
+сегмент самодостаточен для последующей склейки.
+
+Проверки механизма (сцена `vid_target`, 160×90, 4 кадра, blend 6):
+
+- `MANDEX_VIDEO_START=0`: PPM-кадры совпали с `a_p3c` побитово —
+  `a4121cb0…`, `0acaeecf…`, `02f1a24f…`, `eb00ae33…`.
+- `MANDEX_VIDEO_START=2`, `MANDEX_KEYFRAME_BLEND=0`: кадры 2/3 совпали с
+  полным прогоном — `7f45c6e0…`, `aa3a60e4…`; MP4 содержит 2 кадра.
+- С включённым blend отличается только сам keyframe-кадр: в полном
+  прогоне он подменяется warp'ом предыдущего keyframe, а у сегмента,
+  начатого с N, предыдущего keyframe нет. Это ожидаемая цена шва.
+- `SIGTERM` в середине третьего кадра: MP4 остался валидным, `ffprobe`
+  показал 2 завершённых кадра из 3; частичный кадр не попал в файл.
+
+Склейка (`/root/splice_video.sh`) не перекодирует видео:
+
+```bash
+ffmpeg -i part1.mp4 -c copy -bsf:v setts=pts=PTS-STARTPTS -f mpegts p1.ts
+ffmpeg -i part2.mp4 -c copy -bsf:v setts=pts=PTS-STARTPTS -f mpegts p2.ts
+ffmpeg -f concat -safe 0 -i list.txt -c copy -f mpegts joined.ts
+ffmpeg -i joined.ts -c copy -movflags +faststart out.mp4
+```
+
+На тесте 2+2 кадра `framemd5` итогового MP4 в точности равен
+последовательности `framemd5` обоих сегментов (4/4 хеша совпали), то есть
+склейка сохраняет каждый декодированный кадр.
+
+Разделение живого рендера:
+
+| Часть | Кадры | Файл | Бинарник / окружение |
+|---|---|---|---|
+| part 1 | 0..3245 (3246) | `20261201_084906_part1.mp4` | старый `a`, PID 100642; закрыт 05:40 |
+| part 2 | 3246..11436 (8191) | `20261205_054537.mp4` | `a_p3c_resume`, `MANDEX_VIDEO_START=3246`, scope `zrender2-render`, 5 CPU |
+
+Part 1 после `SIGTERM`: 3246 кадров, 108.2 s, 87 MB, H.264 yuv444p
+1920×1080, `ffprobe` декодирует. Part 2: первый кадр `full`, reference
+stats совпали со старым кадром 3246 (`escape 1844497, guard 8604`).
+На 2026-12-06 17:33 part 2 дошёл до кадра 4215/11437 при 5 CPU,
+`frozen 0`. Стык проверен по декодированным кадрам: 3244→3245 mean|Δ|=5.24,
+изменено 15.95%; 3245→3246 mean|Δ|=5.91, изменено 16.04% — это соседние
+кадры, не дубль и не пропуск.
+Итоговый файл будет `20261201_084906_full.mp4`; обёртка
+`/root/launch_zrender_resume.sh` склеит его только если part 2 содержит
+ровно 8191 кадров. На стыке возможен короткий скачок резкости: part 2
+начинается свежим полным рендером, а последние кадры part 1 могли быть
+warp'ами. Дублей нет: 0..3245 + 3246..11436 = 11437.
+
 ## BLA-статистика (фаза 3)
 
 `bench_bla`, `MANDEX_BLA_STATS=1`:
@@ -400,12 +469,17 @@ bla stats: L9 count 1 valid 0
   90 с 3700→7342 элемента (1.97×), CPU на элемент 136→70 ms. Причина:
   BLA делает 122M попаданий, и каждое раньше стоило ~17 `frexp`, ~22
   `ldexp` и ~17 `fmax`.
+- Resume/splice внедрён (`MANDEX_VIDEO_START`, commit `a17921f`): part 1
+  (3246 кадров) сохранён, part 2 (8191 кадров) идёт с кадра 3246 на
+  `a_p3c_resume`; при `start=0` видео не меняется, склейка MPEG-TS
+  сохраняет каждый декодированный кадр.
 - Масштабирование реального кадра: 2/4/6 CPU — 1002/1873/2694 элемента
   за 65 с (2→6 = 2.69×). Но BLA скипает ~99% итераций, поэтому plain-loop
   составляет ~1%, и фаза 5 (AVX2) не внедряется: даже идеальные 4× дают
   ~1.01×. Это измерено, а не оценено.
-- Квота live-рендера поднята с 2 до 5 CPU: при квоте ~5.01 ядра,
-  без квоты ~5.71; хост 6 CPU. Это не изменило параметры рендера.
+- Квота live-рендера поднята с 2 до 5 CPU: у part 1 при квоте ~5.01 ядра,
+  без квоты ~5.71; хост 6 CPU. Part 2 запущен так же на 5 CPU через
+  `CPUQuota=500%`. Это не изменило параметры рендера.
 - Что осталось за рамками: генерация референса по-прежнему однопоточная
   O(N) и на полном N занимает ~12 с на кадр; MPA, более короткий rebase
   и memory-layout BLA-таблицы — отдельные фазы. 3b/4/5 не внедрять.
@@ -433,8 +507,8 @@ time env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
   --palette palettes/big.pal
 sha256sum /tmp/opencode/full0000.ppm
 
-# чистый A/B реального кадра; live-рендер заморожен
-cg=$(awk -F: '$1=="0"{print $3}' /proc/100642/cgroup)
+# чистый A/B реального кадра; live-рендер (part 2, scope) заморожен
+cg=$(systemctl show -p ControlGroup --value zrender2-render.scope)
 p="/sys/fs/cgroup$cg"
 echo 1 > "$p/cgroup.freeze"
 trap 'echo 0 > "$p/cgroup.freeze"' EXIT
@@ -463,9 +537,10 @@ for cpus in 0-1 0-3 0-5; do
 done
 ```
 
-Живой рендер: `cgroup.freeze` найден в
-`/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/100642/cgroup)`;
+Живой рендер (part 2): `cgroup.freeze` находится в
+`/sys/fs/cgroup$(systemctl show -p ControlGroup --value zrender2-render.scope)`;
 `echo 1 > …/cgroup.freeze` — пауза, `echo 0 > …/cgroup.freeze` — продолжение.
 `SIGSTOP` на этом процессе не держится (процесс продолжает исполняться),
 поэтому используется freezer. После каждого бенчмарка проверять
 `grep frozen …/cgroup.events`; случайно оставленный `frozen 1` уже был.
+Part 1 (PID 100642) закрыт и для заморозки больше не существует.

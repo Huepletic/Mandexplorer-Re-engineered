@@ -24,6 +24,7 @@ Headless-замеры выполнялись с `SDL_VIDEODRIVER=dummy` и
 | `a_p23p` | `a_p23` + диагностика `MANDEX_PROGRESS`/`MANDEX_SS` | `e706206c91951d2b82e3da1d925035b259f3c08483883ca31080f3bbfc2652d3` |
 | `a_p3c` | `a_p23p` + 3c: BLA `struct h` без libm | `11fabdc21bba97759479e277fb8ed189daa1186842c9e6d8fe73062254b53cfa` |
 | `a_p3c_resume` | `a_p3c` + `MANDEX_VIDEO_START`/`MANDEX_VIDEO_TRACE` | `39526b7d40dfd7b4888f65d1b86abf290512cd8c9a98f31a5414f735b77c22ee` |
+| `a_p3c_resume12` | `a_p3c_resume` + `MANDEX_ITER_CAP` (express part 3) | `58916aa6244dd8183280004be440a091c4d1babc55c530550a2b9bc209365919` |
 | `a_spec` | экспериментальный BLA-only цикл (3b, отклонён) | `2b218605756995423c4bd6ebd36c1f8ef734641ce56747de01ba5029a4417ce1` |
 
 `a_p23` собран с `MANDEX_RENDER_STATS`/`MANDEX_BLA_STATS`; при выключенных
@@ -35,7 +36,10 @@ Headless-замеры выполнялись с `SDL_VIDEODRIVER=dummy` и
 приведение `n_tiles()` к `usize`; на PPM оно не влияет.
 `a_p3c_resume` — тот же `a_p3c` плюс `MANDEX_VIDEO_START`; при `start=0`
 4-кадровый видео-тест даёт прежние SHA, то есть поведение по умолчанию не
-меняется. Именно он работает на part 2.
+меняется. Именно он работал на part 2.
+`a_p3c_resume12` — `a_p3c_resume` плюс жёсткий `MANDEX_ITER_CAP`; PPM
+`vid_target` (4 кадра) совпал с `a_p3c_resume` побитово, то есть при
+выключенном cap поведение не меняется. Он работает на part 3.
 
 ## Сцены
 
@@ -421,6 +425,58 @@ stats совпали со старым кадром 3246 (`escape 1844497, guard
 ровно 8191 кадров. На стыке возможен короткий скачок резкости: part 2
 начинается свежим полным рендером, а последние кадры part 1 могли быть
 warp'ами. Дублей нет: 0..3245 + 3246..11436 = 11437.
+
+Фактически part 2 был остановлен на 4316, а не на 11436: см.
+«Express-режим part 3». Обёртка не склеивала (1071 != 8191).
+
+## Express-режим part 3 (2026-12-06)
+
+Остаток 4317..11436 не влезал в разумный срок при полном N=16.7M и
+mag 2.5: ~142 keyframe по 57–157 мин, ~10 суток. Пользователь выбрал
+1080p/SSAA=2, N cap 12 Mi и keyframe mag 8; оценка 1.5–2.5 суток.
+
+Замер на кадре 4215 (32×18, SSAA=2). 12 Mi — `MANDEX_ITER_CAP`
+(ограничивает и пиксели, и reference keyframe); 8.4/5.0 Mi —
+диагностический `MANDEX_PIXEL_CAP` (только пиксели, reference полный).
+
+| Вариант | mean Δ | изменено | max Δ |
+|---|---:|---:|---:|
+| N=16.7M | 0 | 0% | 0 |
+| N=12,582,912 | 0.424 | 2.43% | 56 |
+| N=8,388,608 | 3.814 | 17.88% | 87 |
+| N=5,033,164 | 33.455 | 74.31% | 181 |
+
+`MANDEX_ITER_CAP` применяется в `generate_reverse_views` после
+deep-floor/ramp и до probe; `fit_video_n()` — no-op, поэтому N не
+растёт на keyframe. `MANDEX_N_SEARCH` выключен. Reference keyframe
+генерируется до capped N; prefetch следующего keyframe — с 4×
+headroom (до 16.7M), на текущий кадр не влияет.
+
+Part 2 остановлен SIGTERM в keyframe 4317: приложение вышло за 6 s,
+MP4 финализирован на 1071 кадре (3246..4316), 35.7 s, `ffprobe` и
+полное декодирование без ошибок. Part 3:
+
+| Часть | Кадры | Файл | Бинарник / окружение |
+|---|---|---|---|
+| part 3 | 4317..11436 (7120) | `20261206_190714.mp4` | `a_p3c_resume12`, `MANDEX_VIDEO_START=4317`, `MANDEX_ITER_CAP=12582912`, scope `zrender3-render`, 6 CPU |
+
+Ключевые env part 3: `MANDEX_KEYFRAME_MAG=8 MANDEX_DIFF_REUSE=400
+MANDEX_WARP=lanczos MANDEX_KEYFRAME_BLEND=6 MANDEX_DEEP_RAMP=0.15
+MANDEX_DEEP_FLOOR=0.5 MANDEX_ORBIT_FIXED=1 MANDEX_KEYFRAME_PREFETCH=1`.
+`MANDEX_DIFF_REUSE=400` важен: при старом 62 mag 8 не успевает
+сработать.
+
+Расписание mag 8: 63 keyframe, 4317, 4431, 4545, …, 11385. Оценка по
+таймингам part 2, умноженным на 12.58/16.78: ~35 h keyframe-времени
+на 5 CPU, ~30 h на 6 CPU. Первый keyframe измеряется отдельно.
+
+Склейка: `/root/splice_video_multi.sh OUT PART1 PART2 PART3`
+ремуксит каждую часть в MPEG-TS с `setts=pts=PTS-STARTPTS`,
+конкатенирует и возвращает MP4 без перекодирования. Тест
+part1+part2+part1: 7563 кадра, полное декодирование без ошибок.
+`/root/launch_zrender_part3.sh` до старта проверяет
+3246+1071+7120=11437, после — ровно 7120 кадров part 3, затем пишет
+`20261201_084906_full.mp4`.
 
 ## BLA-статистика (фаза 3)
 

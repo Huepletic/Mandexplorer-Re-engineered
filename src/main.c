@@ -69,6 +69,11 @@ static f64 keyframe_max_mag = KEYFRAME_MAX_MAG;
 // for A/B measurement through MANDEX_DIFF_REUSE.
 static i32 keyframe_max_reuse = 10;
 
+// Optional hard ceiling for trajectory iter_max.  Express mode for a video
+// that cannot afford the full deep-floor N; the image is then exactly what a
+// standard render with scene iter_max = cap would produce.
+static u64 iter_cap = 0;
+
 // Overlay toggles (also driven by the Android touch UI).
 static bool ui_info = false;
 static bool ui_help = false;
@@ -618,6 +623,18 @@ static bool dump_once_done = false;
 // Optional render diagnostics.  Off by default; counters are local to a
 // worker and printed once, never atomics per iteration.
 static bool render_stats = false;
+
+// Diagnostic pixel-iteration cap.  Reference generation still uses the full
+// scene iter_max, so escaped pixels are identical to a full render; only
+// pixels that reach the cap change.  Used to measure the two-pass candidate.
+static u64 pixel_iter_cap = 0;
+
+static u64
+pixel_iter_limit (void)
+{
+  return (pixel_iter_cap && pixel_iter_cap < s.scene->iter_max)
+           ? pixel_iter_cap : s.scene->iter_max;
+}
 static usize auto_frames = 0;
 
 
@@ -998,6 +1015,7 @@ generate_reverse_views (const char *start_path, const struct scene *target,
         }
 
       if (n > MAX_ITER_MAX) n = MAX_ITER_MAX;
+      if (iter_cap && n > iter_cap) n = iter_cap;
 
       // Safety net: raise the schedule if pixels still move at that N.  The
       // probe samples at `probe_center + dx` in f64, so it is meaningless once
@@ -3336,7 +3354,7 @@ mandelbrot (f64 delta_re, f64 delta_im, f64 *restrict nx, f64 *restrict ny)
                                               : s.scene->iter_max;
 
   // Hot-loop invariants: these cannot change while a pixel is in flight.
-  const u64 iter_max = s.scene->iter_max;
+  const u64 iter_max = pixel_iter_limit ();
   const f64 *flat_re = reference_orbit.flat_re;
   const f64 *flat_im = reference_orbit.flat_im;
   const bool check_period = period_enabled () && period_safe;
@@ -3692,7 +3710,7 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
   const u64 ref_len = reference_orbit.ref_len ? reference_orbit.ref_len
                                               : s.scene->iter_max;
 
-  while (iter < s.scene->iter_max)
+  while (iter < pixel_iter_limit ())
     {
       if (s.work_generation != atomic_load (&s.generation))
         return 0.0;
@@ -3704,7 +3722,7 @@ mandelbrot_deep (struct dcx dc, f64 *restrict nx, f64 *restrict ny)
       if (bla_table.valid
           && iter_orbit % BLA_BASE_STEP == 0
           && iter_orbit + BLA_BASE_STEP <= ref_len
-          && iter + BLA_BASE_STEP <= s.scene->iter_max)
+          && iter + BLA_BASE_STEP <= pixel_iter_limit ())
         {
           u64 span = 0;
 
@@ -4867,6 +4885,15 @@ main (i32 argc, char **argv)
         keyframe_max_reuse = (i32) v;
     }
 
+  const char *iter_cap_env = getenv ("MANDEX_ITER_CAP");
+
+  if (iter_cap_env)
+    {
+      const unsigned long long v = strtoull (iter_cap_env, NULL, 10);
+      if (v > 0)
+        iter_cap = (u64) v;
+    }
+
   const char *keymag_env = getenv ("MANDEX_KEYFRAME_MAG");
 
   if (keymag_env)
@@ -4957,6 +4984,14 @@ main (i32 argc, char **argv)
     }
 
   dump_prefix = getenv ("MANDEX_DUMP");
+
+  if (getenv ("MANDEX_PIXEL_CAP"))
+    {
+      const char *cap_env = getenv ("MANDEX_PIXEL_CAP");
+      const long long v = strtoll (cap_env, NULL, 10);
+
+      if (v > 0) pixel_iter_cap = (u64) v;
+    }
 
   if (dump_prefix)
     {

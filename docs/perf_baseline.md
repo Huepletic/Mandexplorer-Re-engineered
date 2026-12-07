@@ -1,6 +1,6 @@
 # Baseline и результаты фаз 1–3c
 
-Дата: 2026-12-05/06. Хост: AMD Ryzen 9 5950X, в контейнере `nproc=6`.
+Дата: 2026-12-05/07. Хост: AMD Ryzen 9 5950X, в контейнере `nproc=6`.
 Все замеры — в worktree `/root/mandexplorer-perf`; живой рендер
 (`PID 100642`, part 1) на время приёмочных замеров заморожен через cgroup
 freezer (`cgroup.freeze=1`), после — разморожен. Часть ранних быстрых
@@ -449,34 +449,61 @@ mag 2.5: ~142 keyframe по 57–157 мин, ~10 суток. Пользоват�
 `MANDEX_ITER_CAP` применяется в `generate_reverse_views` после
 deep-floor/ramp и до probe; `fit_video_n()` — no-op, поэтому N не
 растёт на keyframe. `MANDEX_N_SEARCH` выключен. Reference keyframe
-генерируется до capped N; prefetch следующего keyframe — с 4×
-headroom (до 16.7M), на текущий кадр не влияет.
+генерируется до capped N. Prefetch следующего keyframe — с 4×
+headroom (до 16.7M) — может быть adopt-нут текущим кадром:
+`prefetch_adopt()` принимает орбиту при
+`prefetch_scene->iter_max >= s.scene->iter_max`. На 4431 это дало
+reference 16,777,216 при runtime N 12,582,912; reference escapes на
+5,112,653, BLA-пропуски перестают срабатывать, кадр идёт ~1
+тайл/мин. В part 3 prefetch выключен; каждый keyframe строит свой
+reference до capped N.
 
 Part 2 остановлен SIGTERM в keyframe 4317: приложение вышло за 6 s,
-MP4 финализирован на 1071 кадре (3246..4316), 35.7 s, `ffprobe` и
-полное декодирование без ошибок. Part 3:
+MP4 финализирован на 1071 кадре (3246..4316), 35.7 s видео; рендер
+занял 36.8 h. `ffprobe` и полное декодирование без ошибок. Part 3:
 
 | Часть | Кадры | Файл | Бинарник / окружение |
 |---|---|---|---|
-| part 3 | 4317..11436 (7120) | `20261206_190714.mp4` | `a_p3c_resume12`, `MANDEX_VIDEO_START=4317`, `MANDEX_ITER_CAP=12582912`, scope `zrender3-render`, 6 CPU |
+| part3a | 4317..4430 (114) | `20261206_190714_part3a.mp4` | `a_p3c_resume12`, `MANDEX_VIDEO_START=4317`, `MANDEX_ITER_CAP=12582912`, `MANDEX_KEYFRAME_PREFETCH=1`, scope `zrender3-render`, 6 CPU; SIGTERM, MP4 финализирован |
+| part3b | 4431..11436 (7006) | `20261207_062647.mp4` | `a_p3c_resume12`, `MANDEX_VIDEO_START=4431`, `MANDEX_ITER_CAP=12582912`, prefetch выключен, scope `zrender3b-render`, 6 CPU |
 
 Ключевые env part 3: `MANDEX_KEYFRAME_MAG=8 MANDEX_DIFF_REUSE=400
 MANDEX_WARP=lanczos MANDEX_KEYFRAME_BLEND=6 MANDEX_DEEP_RAMP=0.15
-MANDEX_DEEP_FLOOR=0.5 MANDEX_ORBIT_FIXED=1 MANDEX_KEYFRAME_PREFETCH=1`.
-`MANDEX_DIFF_REUSE=400` важен: при старом 62 mag 8 не успевает
-сработать.
+MANDEX_DEEP_FLOOR=0.5 MANDEX_ORBIT_FIXED=1`. В part 3
+`MANDEX_KEYFRAME_PREFETCH` выключен: иначе 4431 adopt-ит reference
+16.77M при runtime N 12.58M (см. ниже). `MANDEX_DIFF_REUSE=400`
+важен: при старом 62 mag 8 не успевает сработать.
 
-Расписание mag 8: 63 keyframe, 4317, 4431, 4545, …, 11385. Оценка по
-таймингам part 2, умноженным на 12.58/16.78: ~35 h keyframe-времени
-на 5 CPU, ~30 h на 6 CPU. Первый keyframe измеряется отдельно.
+Расписание mag 8: 63 keyframe, 4317, 4431, 4545, …, 11385. Keyframe
+4317 при N=12,582,912 занял 36.8 min (37.4 min от старта приложения). В part 2
+отдельные keyframe шли 16–401 min, поэтому оценка part 3 — 1.5–3
+суток, а не жёсткие 30–35 h; диапазон уточняется по 4431/4545.
 
-Склейка: `/root/splice_video_multi.sh OUT PART1 PART2 PART3`
+Сбой 4431: prefetch для 4431 построил reference 16,777,216 (4×
+headroom), 4431 его adopt-нул при runtime N 12,582,912. Reference
+escapes на 5,112,653; хвост невалиден, BLA не пропускает, кадр
+делает 167–168 тайлов за ~10 h (прогноз ~65 h). Процесс остановлен
+SIGTERM 2026-12-07 05:47; MP4 финализирован на 114 кадрах
+(4317..4430), 3.8 s, декодируется чисто, файл
+`20261206_190714_part3a.mp4`.
+
+Диагностика 4431 в 1920×1080 с собственным reference 12,582,912
+(`MANDEX_KEYFRAME_PREFETCH` выключен): **1330 s (22.2 min)** на
+полный кадр, 4050 тайлов. Live-прогон с adopt-reference 16.77M за
+~10 h сделал 167–168 тайлов. Верхние 40 строк self-reference PPM
+отличаются от live-полосы 4431 (mean |Δ| 3.2, 23.7% пикселей, PSNR
+27.4 dB); live-полоса в финал не входит. Шов 4430→4431 по diag-PPM:
+PSNR 13.96 dB (4316→4317 — 14.02 dB), в норме. Part 3 продолжен с 4431
+(`MANDEX_VIDEO_START=4431`, prefetch выключен), ожидается 7006
+кадров.
+
+Склейка: `/root/splice_video_multi.sh OUT PART1 PART2 PART3A PART3B`
 ремуксит каждую часть в MPEG-TS с `setts=pts=PTS-STARTPTS`,
 конкатенирует и возвращает MP4 без перекодирования. Тест
 part1+part2+part1: 7563 кадра, полное декодирование без ошибок.
-`/root/launch_zrender_part3.sh` до старта проверяет
-3246+1071+7120=11437, после — ровно 7120 кадров part 3, затем пишет
-`20261201_084906_full.mp4`.
+Сумма сегментов: 3246+1071+114+7006=11437. `launch_zrender_part3b.sh`
+проверяет part3a=114 и ожидает 7006 кадров part3b; после этого
+четырёхчастная склейка даёт `20261201_084906_full.mp4`.
 
 ## BLA-статистика (фаза 3)
 

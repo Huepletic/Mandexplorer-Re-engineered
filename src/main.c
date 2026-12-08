@@ -943,6 +943,17 @@ generate_reverse_views (const char *start_path, const struct scene *target,
       }
   }
 
+  if (iter_cap && deep_ramp > 0.0)
+    {
+      const u64 floor_n = (u64) ((f64) n_deep_c * deep_floor);
+      if (floor_n > iter_cap)
+        fprintf (stderr,
+                 "warning: iter_cap %llu below deep floor %llu; "
+                 "deep-floor wins at deep frames\n",
+                 (unsigned long long) iter_cap,
+                 (unsigned long long) floor_n);
+    }
+
   s.work_generation = atomic_load (&s.generation);
 
   for (usize i = 0; i < frames; ++i)
@@ -1008,14 +1019,18 @@ generate_reverse_views (const char *start_path, const struct scene *target,
                      * pow ((f64) n_deep_c / (f64) n_floor, frac));
       if (n < n_floor) n = n_floor;
 
-      if (deep_ramp > 0.0 && frac >= deep_ramp)
-        {
-          const u64 floor_n = (u64) ((f64) n_deep_c * deep_floor);
-          if (n < floor_n) n = floor_n;
-        }
-
       if (n > MAX_ITER_MAX) n = MAX_ITER_MAX;
       if (iter_cap && n > iter_cap) n = iter_cap;
+
+      // Deep-floor is a lower bound and must win over iter_cap.  Otherwise a
+      // cap below n_deep_c*deep_floor silently turns the protected deep band
+      // into flat interior (the 2026-12-07 part3b tail).
+      if (deep_ramp > 0.0 && frac >= deep_ramp)
+        {
+          u64 floor_n = (u64) ((f64) n_deep_c * deep_floor);
+          if (floor_n > MAX_ITER_MAX) floor_n = MAX_ITER_MAX;
+          if (n < floor_n) n = floor_n;
+        }
 
       // Safety net: raise the schedule if pixels still move at that N.  The
       // probe samples at `probe_center + dx` in f64, so it is meaningless once

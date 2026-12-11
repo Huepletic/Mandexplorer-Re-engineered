@@ -21,6 +21,11 @@ a_pgo_gen
 *.raw
 nohup.out
 
+# Site media: web cuts are tracked, masters and release-only 1080p are not
+!docs/assets/teaser.mp4
+!docs/assets/film-720p.mp4
+dist/
+
 # Local agent workspace state
 .jspace/
 repo-map.json

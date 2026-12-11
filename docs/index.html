@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mandexplorer — a 91-order Mandelbrot zoom</title>
 <meta name="description" content="Mandexplorer is a C/SDL2 Mandelbrot explorer and deterministic offline renderer. Watch a 6:21 deep zoom, 11,437 frames at 1920×1080 with 2×2 supersampling.">
+<link rel="canonical" href="https://huepletic.github.io/Mandexplorer-Re-engineered/">
 <meta name="theme-color" content="#07080b">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
@@ -95,6 +96,9 @@
     .nav-links { gap: 16px; }
     .nav-links .secondary { display: none; }
     .wrap { width: min(100% - 36px, var(--max)); }
+  }
+  @media (max-width: 390px) {
+    .nav-links a:not(.github) { display: none; }
   }
 
   /* ---------- hero ---------- */
@@ -388,7 +392,7 @@
       <div class="film-notes">
         <div>
           <p>
-            The full film is assembled from four separately rendered parts and spliced
+            The full film is assembled from three separately rendered parts and spliced
             without a lossy re-encode. The final web cut adds a public-domain piano score;
             the archival master stays silent and untouched.
           </p>

@@ -11,7 +11,7 @@ A six-minute Mandelbrot zoom, rendered deterministically on a 6-core CPU.
   (8.85 × 10<sup>90</sup> magnification, 302.1 doublings)
 - **Reference orbit:** 16,777,216 iterations
 - **Palette:** `palettes/big.pal`
-- **Render:** four parts, spliced by MPEG-TS remux without re-encoding
+- **Render:** three parts, spliced by MPEG-TS remux without re-encoding
 - **Music:** Erik Satie, *Gymnopédies* Nos. 1–3, performed by Michael Laucke
   (public domain)
 

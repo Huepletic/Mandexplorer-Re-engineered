@@ -60,11 +60,17 @@ ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \
   -i "$MUSIC_DIR/gymnopedie2.flac" -i "$MUSIC_DIR/gymnopedie3.flac" \
   -filter_complex "[0:v]scale=1280:720:flags=lanczos[v];${AUDIO_CHAIN}" \
   -map "[v]" -map "[a]" \
-  -c:v libx264 -preset slow -crf 23 -maxrate 1600k -bufsize 3200k \
+  -c:v libx264 -preset slow -crf 23 -maxrate 1500k -bufsize 3000k \
   -pix_fmt yuv420p -g 120 \
   -x264-params "aq-mode=3" -threads "$THREADS" \
   -c:a aac -b:a 128k -ar 48000 \
   -movflags +faststart -shortest "$OUT_720"
+
+size720=$(stat -c %s "$OUT_720")
+if [ "$size720" -gt 95000000 ]; then
+  echo "error: $OUT_720 is $size720 bytes; lower the bitrate before committing" >&2
+  exit 1
+fi
 
 echo "encoding 1080p release cut..."
 ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \

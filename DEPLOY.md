@@ -37,7 +37,7 @@ git push -u origin release/v1
 ```
 
 Open a pull request against `main`. The branch already contains the whole
-render/performance history (`perf/blueprint`, 42 commits ahead of `main`).
+render/performance history (`perf/blueprint`, 40+ commits ahead of `main`).
 
 ## 2. Merge and enable Pages
 

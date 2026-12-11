@@ -165,7 +165,7 @@ worker pool.
 
 ## Deterministic video pipeline
 
-The final film was rendered in four parts and assembled without a lossy
+The final film was rendered in three parts and assembled without a lossy
 re-encode. A few invariants make the result reproducible:
 
 - Every frame is unique; the "held frame" look in earlier cuts was keyframe

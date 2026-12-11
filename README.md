@@ -11,6 +11,7 @@
 [![Build](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml/badge.svg)](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml)
 
 [**Watch the film**](https://huepletic.github.io/Mandexplorer-Re-engineered/#film) ·
+[Download 1080p](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest) ·
 [Build](#build) ·
 [Reverse video](#reverse-video-offline-zoom) ·
 [Documentation](#documentation)

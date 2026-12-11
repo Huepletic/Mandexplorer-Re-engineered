@@ -20,7 +20,7 @@ A six-minute Mandelbrot zoom, rendered deterministically on a 6-core CPU.
 | File | Notes |
 |---|---|
 | `mandexplorer-1080p.mp4` | 1080p web cut with music, H.264/AAC |
-| `mandexplorer-720p.mp4` | smaller inline cut |
+| `mandexplorer-720p.mp4` | smaller inline cut (same file as the site's `film-720p.mp4`) |
 | `SHA256SUMS` | checksums for the uploaded files |
 
 The silent archival master is kept offline; it is not a release asset.

@@ -6,6 +6,7 @@
 <title>Mandexplorer — a 91-order Mandelbrot zoom</title>
 <meta name="description" content="Mandexplorer is a C/SDL2 Mandelbrot explorer and deterministic offline renderer. Watch a 6:21 deep zoom, 11,437 frames at 1920×1080 with 2×2 supersampling.">
 <meta name="theme-color" content="#07080b">
+<meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Mandexplorer — a 91-order Mandelbrot zoom">
 <meta property="og:description" content="A 6:21 descent through 91 orders of magnitude. 11,437 frames, 1920×1080, 2×2 SSAA, rendered on a 6-core CPU.">
@@ -16,6 +17,7 @@
 <meta name="twitter:description" content="A 6:21 descent through 91 orders of magnitude. 11,437 frames, 1920×1080, 2×2 SSAA.">
 <meta name="twitter:image" content="https://huepletic.github.io/Mandexplorer-Re-engineered/assets/og.jpg">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2307080b'/%3E%3Ccircle cx='32' cy='32' r='15' fill='none' stroke='%23ff6b6b' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23ffb86b'/%3E%3C/svg%3E">
+<link rel="preload" as="image" href="assets/hero.jpg">
 <style>
   :root {
     --bg: #07080b;
@@ -24,8 +26,8 @@
     --line: rgba(255,255,255,.10);
     --line-soft: rgba(255,255,255,.06);
     --text: #eceef4;
-    --muted: #a0a6b3;
-    --dim: #6d7382;
+    --muted: #a6acb9;
+    --dim: #7f8797;
     --red: #ff6b6b;
     --amber: #ffb86b;
     --blue: #7aa2ff;
@@ -90,7 +92,8 @@
   .nav-links .github { color: var(--text); }
   .nav-links .github::after { content: " ↗"; color: var(--dim); }
   @media (max-width: 760px) {
-    .nav-links a:not(.github) { display: none; }
+    .nav-links { gap: 16px; }
+    .nav-links .secondary { display: none; }
     .wrap { width: min(100% - 36px, var(--max)); }
   }
 
@@ -316,8 +319,8 @@
     <nav class="nav-links" aria-label="Main">
       <a href="#film">Film</a>
       <a href="#gallery">Gallery</a>
-      <a href="#features">Features</a>
-      <a href="#build">Build</a>
+      <a class="secondary" href="#features">Features</a>
+      <a class="secondary" href="#build">Build</a>
       <a class="github" href="https://github.com/Huepletic/Mandexplorer-Re-engineered">GitHub</a>
     </nav>
   </div>
@@ -345,7 +348,7 @@
       </dl>
     </div>
     <figure class="hero-art">
-      <img src="assets/hero.jpg" width="1920" height="1080" alt="A red Mandelbrot spiral with a dark central bulb, rendered from the film.">
+      <img src="assets/hero.jpg" width="1920" height="1080" fetchpriority="high" alt="A red Mandelbrot spiral with a dark central bulb, rendered from the film.">
       <figcaption>frame 900 · the first spiral</figcaption>
     </figure>
   </section>

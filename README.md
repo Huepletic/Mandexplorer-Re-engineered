@@ -142,8 +142,8 @@ are still moving. Frames are rendered full-size with SSAA=2, same as recorded
 video.
 
 For long renders, the pipeline supports resuming from a scene saved mid-zoom
-and splicing parts with MPEG-TS remux (`splice_video_multi.sh` in the render
-workspace). Splices do not re-encode and do not add a generation loss.
+and splicing parts with MPEG-TS remux ([`tools/splice_video_multi.sh`](tools/splice_video_multi.sh)).
+Splices do not re-encode and do not add a generation loss.
 
 ## Deep zoom acceleration (BLA)
 

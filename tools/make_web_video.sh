@@ -55,14 +55,15 @@ AUDIO_CHAIN+="[a123]atrim=0:${DUR},asetpts=N/SR/TB,"
 AUDIO_CHAIN+="afade=t=in:st=0:d=2,afade=t=out:st=${FADE_OUT_START}:d=4,"
 AUDIO_CHAIN+="loudnorm=I=-19:TP=-2:LRA=9[a]"
 
-echo "encoding 720p web cut..."
+echo "encoding 720p web cut (capped for the repository)..."
 ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \
   -i "$MUSIC_DIR/gymnopedie2.flac" -i "$MUSIC_DIR/gymnopedie3.flac" \
   -filter_complex "[0:v]scale=1280:720:flags=lanczos[v];${AUDIO_CHAIN}" \
   -map "[v]" -map "[a]" \
-  -c:v libx264 -preset slow -crf 21 -pix_fmt yuv420p \
+  -c:v libx264 -preset slow -crf 23 -maxrate 1600k -bufsize 3200k \
+  -pix_fmt yuv420p -g 120 \
   -x264-params "aq-mode=3" -threads "$THREADS" \
-  -c:a aac -b:a 160k -ar 48000 \
+  -c:a aac -b:a 128k -ar 48000 \
   -movflags +faststart -shortest "$OUT_720"
 
 echo "encoding 1080p release cut..."
@@ -70,7 +71,7 @@ ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \
   -i "$MUSIC_DIR/gymnopedie2.flac" -i "$MUSIC_DIR/gymnopedie3.flac" \
   -filter_complex "[0:v]scale=1920:1080:flags=lanczos[v];${AUDIO_CHAIN}" \
   -map "[v]" -map "[a]" \
-  -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p \
+  -c:v libx264 -preset slow -crf 21 -pix_fmt yuv420p -g 120 \
   -x264-params "aq-mode=3" -threads "$THREADS" \
   -c:a aac -b:a 192k -ar 48000 \
   -movflags +faststart -shortest "$OUT_1080"
@@ -82,3 +83,6 @@ echo
 echo "verify:"
 ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$OUT_720"
 ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$OUT_1080"
+echo
+echo "sha256:"
+sha256sum "$OUT_720" "$OUT_1080"

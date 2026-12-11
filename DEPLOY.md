@@ -22,7 +22,8 @@ cd /root/mandexplorer-site
 git push -u origin release/v1
 ```
 
-Or move the branch as a bundle:
+Or move the branch as a bundle. A ready one is at
+`/root/mandexplorer-release-v1.bundle` (19 MB); regenerate it with:
 
 ```bash
 # on this host
@@ -64,7 +65,8 @@ THREADS=4 tools/make_web_video.sh /root/Mandexplorer/20261201_084906_full_v3.mp4
 
 Outputs:
 
-- `docs/assets/film-720p.mp4` — inline player, commit this file.
+- `docs/assets/film-720p.mp4` — inline player, commit this file (the encode is
+  capped at 1.6 Mbit/s so it stays below GitHub's 100 MB file limit).
 - `dist/mandexplorer-1080p.mp4` — release asset, do not commit (`dist/` is
   ignored).
 
@@ -87,8 +89,18 @@ Tag `v1.0.0` and attach:
 - `docs/assets/film-720p.mp4` (optional, same file as the site)
 - SHA-256 checksums for both.
 
-Use [`docs/RELEASE_NOTES_v1.0.md`](docs/RELEASE_NOTES_v1.0.md) as the release
-body once the final numbers are filled in.
+With GitHub CLI:
+
+```bash
+gh release create v1.0.0 \
+  dist/mandexplorer-1080p.mp4 \
+  --title "Mandexplorer v1.0.0 — 91 orders of magnitude" \
+  --notes-file docs/RELEASE_NOTES_v1.0.md
+```
+
+Or create the release in the web UI and upload the files there. Use
+[`docs/RELEASE_NOTES_v1.0.md`](docs/RELEASE_NOTES_v1.0.md) as the body once the
+final numbers are filled in.
 
 ## 5. Repository metadata
 

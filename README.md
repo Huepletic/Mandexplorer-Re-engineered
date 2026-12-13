@@ -19,6 +19,8 @@
 
 </div>
 
+<video src="https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/download/v1.0.0/mandexplorer-720p.mp4" controls width="100%"></video>
+
 ---
 
 ## The film

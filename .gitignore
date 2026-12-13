@@ -21,6 +21,10 @@ a_pgo_gen
 *.raw
 nohup.out
 
+# Inline web film (tracked)
+!docs/assets/film-720p.mp4
+!docs/assets/poster.jpg
+
 # Local web encodes and release assets
 dist/
 

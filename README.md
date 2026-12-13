@@ -19,7 +19,7 @@
 
 </div>
 
-<video src="https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/download/v1.0.0/mandexplorer-720p.mp4" controls width="100%"></video>
+<video src="https://github.com/user-attachments/assets/fe1e8710-fd13-42f5-8647-d4252beed64e" controls width="100%"></video>
 
 ---
 

@@ -25,7 +25,8 @@ git push -u origin release/v1
 ```
 
 Or move the branch as a bundle. A ready one is at
-`/root/mandexplorer-release-v1.bundle` (19 MB); regenerate it with:
+`/root/mandexplorer-release-v1.bundle` (94 MB, includes the 720p web cut);
+regenerate it with:
 
 ```bash
 # on this host

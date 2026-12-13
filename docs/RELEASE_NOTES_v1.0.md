@@ -17,13 +17,14 @@ A six-minute Mandelbrot zoom, rendered deterministically on a 6-core CPU.
 
 ## Assets
 
-| File | Notes |
-|---|---|
-| `mandexplorer-1080p.mp4` | 1080p web cut with music, H.264/AAC |
-| `mandexplorer-720p.mp4` | smaller inline cut (same file as the site's `film-720p.mp4`) |
-| `SHA256SUMS` | checksums for the uploaded files |
+| File | Size | Notes |
+|---|---:|---|
+| `mandexplorer-1080p.mp4` | 1.20 GB | 1080p web cut with music, H.264/AAC |
+| `mandexplorer-720p.mp4` | 77.9 MB | smaller inline cut (same file as the site's `film-720p.mp4`) |
+| `SHA256SUMS` | — | checksums for the uploaded files |
 
-The silent archival master is kept offline; it is not a release asset.
+The silent archival master is kept offline; it is not a release asset. Its
+SHA-256 is `e1c1a6b1eee3298aec0a6c30b7c62d60fb8ad85d74cdff9bb73dc2c04b75da10`.
 
 ## Technical notes
 
@@ -36,7 +37,9 @@ The silent archival master is kept offline; it is not a release asset.
   orbit per frame, removing false flat regions.
 - The final part uses a 2.5× keyframe magnification and a 51-frame cadence,
   matching the first two parts; the 8× express mode was rejected because of
-  visible warp.
+  visible warp. It rendered 7,120 frames in 44.8 h with 140 keyframes.
+- The master passed frame-count, full-decode, seam `framemd5`, and SHA-256
+  verification; the deep tail (after 4:32) is detailed rather than flat.
 
 ## Links
 
@@ -48,5 +51,9 @@ The silent archival master is kept offline; it is not a release asset.
 ## Checksums
 
 ```text
-TODO: fill after the final web encodes
+3e846118aa69bb4cd12181e55fd1181b21e10945cbf470b9a4736dbf997c8178  mandexplorer-720p.mp4
+fea2e908443b1a61ddbcf81a750078f20868c8aa41477bdb3b3a772773c8f061  mandexplorer-1080p.mp4
+
+silent archival master (not uploaded):
+e1c1a6b1eee3298aec0a6c30b7c62d60fb8ad85d74cdff9bb73dc2c04b75da10  master_v3.mp4
 ```

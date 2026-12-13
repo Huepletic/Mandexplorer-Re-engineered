@@ -24,6 +24,9 @@ nohup.out
 # Local web encodes and release assets
 dist/
 
+# The inline film served by Pages
+!docs/film-720p.mp4
+
 # Local agent workspace state
 .jspace/
 repo-map.json

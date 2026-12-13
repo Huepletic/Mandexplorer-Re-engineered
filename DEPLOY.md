@@ -1,14 +1,16 @@
 # Deployment
 
 This branch (`release/v1`) is the deployable cut: rewritten README, a static
-project page in `docs/`, a 30-second teaser, a build workflow, and the video
-packaging script. Nothing has been pushed: this host has no GitHub credentials.
+project page in `docs/`, the full 720p web cut (plus an optional 30 s teaser),
+a build workflow, and the video packaging script. Nothing has been pushed:
+this host has no GitHub credentials.
 
 ## What is in the branch
 
 - `README.md` — project front page, film specs, build and render instructions.
 - `docs/index.html` — GitHub Pages landing page (no external JS or fonts).
-- `docs/assets/` — hero/gallery stills, social preview, 30 s teaser.
+- `docs/assets/` — hero/gallery stills, social preview, full 720p film,
+  optional 30 s teaser.
 - `.github/workflows/build.yml` — Ubuntu build + smoke test.
 - `tools/make_web_video.sh` — makes the 720p inline cut and 1080p release cut.
 - `docs/.nojekyll` — serve the folder as-is, no Jekyll processing.
@@ -66,20 +68,21 @@ THREADS=4 tools/make_web_video.sh /root/Mandexplorer/20261201_084906_full_v3.mp4
 Outputs:
 
 - `docs/assets/film-720p.mp4` — inline player, commit this file (the encode is
-  capped at 1.6 Mbit/s so it stays below GitHub's 100 MB file limit).
+  capped at 1.5 Mbit/s so it stays below GitHub's 100 MB file limit).
 - `dist/mandexplorer-1080p.mp4` — release asset, do not commit (`dist/` is
   ignored).
 
 Both cuts add the public-domain Satie score. The master remains silent.
 
-After the script finishes, point the player at the full film:
+The player already points at the full film:
 
 ```html
 <source src="assets/film-720p.mp4" type="video/mp4">
 ```
 
-and update the `TEASER` label in `docs/index.html` to `FILM` plus the runtime.
-Keep or remove the teaser as you prefer.
+and the label reads `FILM` plus the runtime. The 30 s teaser is kept only as an
+optional short preview; nothing links to it. Remove it if a smaller clone
+matters more than the preview.
 
 ## 4. Create the release
 

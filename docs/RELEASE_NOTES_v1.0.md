@@ -20,7 +20,7 @@ A six-minute Mandelbrot zoom, rendered deterministically on a 6-core CPU.
 | File | Size | Notes |
 |---|---:|---|
 | `mandexplorer-1080p.mp4` | 1.20 GB | 1080p web cut with music, H.264/AAC |
-| `mandexplorer-720p.mp4` | 77.9 MB | smaller inline cut (same file as the site's `film-720p.mp4`) |
+| `mandexplorer-720p.mp4` | 77.9 MB | smaller 720p web cut |
 | `SHA256SUMS` | — | checksums for the uploaded files |
 
 The silent archival master is kept offline; it is not a release asset. Its
@@ -43,10 +43,10 @@ SHA-256 is `e1c1a6b1eee3298aec0a6c30b7c62d60fb8ad85d74cdff9bb73dc2c04b75da10`.
 
 ## Links
 
-- Project page: <https://huepletic.github.io/Mandexplorer-Re-engineered/>
+- Release: <https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/tag/v1.0.0>
 - Source: <https://github.com/Huepletic/Mandexplorer-Re-engineered>
-- Performance log: [`docs/PERF_BLUEPRINT.md`](PERF_BLUEPRINT.md),
-  [`docs/perf_baseline.md`](perf_baseline.md)
+- Performance log: [`docs/PERF_BLUEPRINT.md`](https://github.com/Huepletic/Mandexplorer-Re-engineered/blob/main/docs/PERF_BLUEPRINT.md),
+  [`docs/perf_baseline.md`](https://github.com/Huepletic/Mandexplorer-Re-engineered/blob/main/docs/perf_baseline.md)
 
 ## Checksums
 

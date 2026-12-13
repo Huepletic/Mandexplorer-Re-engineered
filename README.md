@@ -10,15 +10,10 @@
 [![Render](https://img.shields.io/badge/render-1080p%20%C2%B7%20SSAA%202%C3%972-ffb86b?style=flat-square)](#the-film)
 [![Build](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml/badge.svg)](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml)
 
-[**Watch the film**](https://huepletic.github.io/Mandexplorer-Re-engineered/#film) ·
-[Download 1080p](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest) ·
+[**Download the film**](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest) ·
 [Build](#build) ·
 [Reverse video](#reverse-video-offline-zoom) ·
 [Documentation](#documentation)
-
-<a href="https://huepletic.github.io/Mandexplorer-Re-engineered/">
-  <img src="docs/assets/hero.jpg" alt="A red Mandelbrot spiral rendered by Mandexplorer" width="100%">
-</a>
 
 <sub>11,437 frames · 1920×1080 · 2×2 SSAA · 91 orders of magnitude</sub>
 
@@ -44,7 +39,8 @@ A six-minute fall from the classic Mandelbrot set into a view
 | Master | silent H.264/MP4; parts spliced by remux, no re-encode |
 | Web cut | + Erik Satie, *Gymnopédies* Nos. 1–3, perf. Michael Laucke (public domain) |
 
-The film lives on the [project page](https://huepletic.github.io/Mandexplorer-Re-engineered/#film).
+The film is available from the
+[releases page](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest).
 The archival master is silent; music is added only to the web release.
 
 ## What it is
@@ -250,7 +246,7 @@ goose-port/     Go port notes (separate track)
   statistics, part-by-part render log.
 - [RFF 2 analysis](docs/RFF_2_ANALYSIS.md) — reference-orbit and perturbation
   notes.
-- [Deployment notes](DEPLOY.md) — how the site and release assets are built.
+- [Release notes](docs/RELEASE_NOTES_v1.0.md) — film specs and checksums.
 
 ## License and credits
 

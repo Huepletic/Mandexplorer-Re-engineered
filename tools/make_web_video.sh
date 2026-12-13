@@ -4,8 +4,8 @@
 #   tools/make_web_video.sh /path/to/20261201_084906_full_v3.mp4
 #
 # Outputs:
-#   docs/assets/film-720p.mp4        inline player (committed to the site)
-#   dist/mandexplorer-1080p.mp4      release asset (not committed)
+#   dist/mandexplorer-720p.mp4       smaller web cut
+#   dist/mandexplorer-1080p.mp4      full-size web cut
 #
 # Music: Erik Satie, Gymnopédies Nos. 1-3, performed by Michael Laucke.
 # Public domain, via Wikimedia Commons.
@@ -20,11 +20,11 @@ fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MUSIC_DIR="${MUSIC_DIR:-$HOME/.cache/mandexplorer-music}"
-OUT_720="$ROOT/docs/assets/film-720p.mp4"
+OUT_720="$ROOT/dist/mandexplorer-720p.mp4"
 OUT_1080="$ROOT/dist/mandexplorer-1080p.mp4"
 THREADS="${THREADS:-2}"
 
-mkdir -p "$MUSIC_DIR" "$ROOT/dist" "$ROOT/docs/assets"
+mkdir -p "$MUSIC_DIR" "$ROOT/dist"
 
 fetch () {
   local url="$1" dest="$2"
@@ -55,7 +55,7 @@ AUDIO_CHAIN+="[a123]atrim=0:${DUR},asetpts=N/SR/TB,"
 AUDIO_CHAIN+="afade=t=in:st=0:d=2,afade=t=out:st=${FADE_OUT_START}:d=4,"
 AUDIO_CHAIN+="loudnorm=I=-19:TP=-2:LRA=9[a]"
 
-echo "encoding 720p web cut (capped for the repository)..."
+echo "encoding 720p web cut..."
 ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \
   -i "$MUSIC_DIR/gymnopedie2.flac" -i "$MUSIC_DIR/gymnopedie3.flac" \
   -filter_complex "[0:v]scale=1280:720:flags=lanczos[v];${AUDIO_CHAIN}" \
@@ -68,7 +68,7 @@ ffmpeg -v warning -y -i "$MASTER" -i "$MUSIC_DIR/gymnopedie1.flac" \
 
 size720=$(stat -c %s "$OUT_720")
 if [ "$size720" -gt 95000000 ]; then
-  echo "error: $OUT_720 is $size720 bytes; lower the bitrate before committing" >&2
+  echo "error: $OUT_720 is $size720 bytes; lower the bitrate before publishing" >&2
   exit 1
 fi
 

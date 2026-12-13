@@ -1,9 +1,12 @@
 # Deployment
 
-This branch (`release/v1`) is the deployable cut: rewritten README, a static
-project page in `docs/`, the full 720p web cut (plus an optional 30 s teaser),
-a build workflow, and the video packaging script. Nothing has been pushed:
-this host has no GitHub credentials.
+This branch is deployed. `release/v1` was merged into `main` on 2026-12-14,
+GitHub Pages is built from `main /docs`, and release `v1.0.0` is published.
+The steps below document how it was done and how to repeat it.
+
+The cut: rewritten README, a static project page in `docs/`, the full 720p web
+cut (plus an optional 30 s teaser), a build workflow, and the video packaging
+script.
 
 ## What is in the branch
 
@@ -17,7 +20,8 @@ this host has no GitHub credentials.
 
 ## 1. Push the branch
 
-From a machine that has push access:
+Done on 2026-12-14; `main` now contains the release. To repeat from a machine
+that has push access:
 
 ```bash
 cd /root/mandexplorer-site

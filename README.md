@@ -39,8 +39,10 @@ A six-minute fall from the classic Mandelbrot set into a view
 | Master | silent H.264/MP4; parts spliced by remux, no re-encode |
 | Web cut | + Erik Satie, *Gymnopédies* Nos. 1–3, perf. Michael Laucke (public domain) |
 
-The film is available from the
-[releases page](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest).
+The film is available from the releases page:
+[1080p with music, 1.2 GB](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest/download/mandexplorer-1080p.mp4) ·
+[720p with music, 78 MB](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest/download/mandexplorer-720p.mp4).
+
 The archival master is silent; music is added only to the web release.
 
 ## What it is

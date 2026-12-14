@@ -7,43 +7,18 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-ff6b6b?style=flat-square)](LICENSE)
 [![C11](https://img.shields.io/badge/C-C11-7aa2ff?style=flat-square)](Makefile)
 [![SDL2](https://img.shields.io/badge/SDL2-2.x-74d6a5?style=flat-square)](https://www.libsdl.org/)
-[![Render](https://img.shields.io/badge/render-1080p%20%C2%B7%20SSAA%202%C3%972-ffb86b?style=flat-square)](#the-film)
 [![Build](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml/badge.svg)](https://github.com/Huepletic/Mandexplorer-Re-engineered/actions/workflows/build.yml)
 
-[**Download the film**](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest) ·
 [Build](#build) ·
 [Reverse video](#reverse-video-offline-zoom) ·
-[Documentation](#documentation)
-
-<sub>11,437 frames · 1920×1080 · 2×2 SSAA · 91 orders of magnitude</sub>
+[Documentation](#documentation) ·
+[Releases](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest)
 
 </div>
 
 <video src="https://github.com/user-attachments/assets/fe1e8710-fd13-42f5-8647-d4252beed64e" controls width="100%"></video>
 
 ---
-
-## The film
-
-A six-minute fall from the classic Mandelbrot set into a view
-**9.03595517049343551 × 10<sup>−91</sup>** wide — a magnification of
-**8.85 × 10<sup>90</sup>**, or 302.1 doublings.
-
-| | |
-|---|---|
-| Runtime | 6:21 (381.233 s) at 30 fps |
-| Frames | 11,437, all unique |
-| Resolution | 1920×1080, 2×2 supersampling (3840×2160 samples) |
-| Zoom | width 8 → 9.03595517049343551 × 10<sup>−91</sup> |
-| Reference orbit | 16,777,216 iterations |
-| Palette | [`palettes/big.pal`](palettes/big.pal) |
-| Renderer | CPU, 6 cores, perturbation + BLA |
-| Master | silent H.264/MP4; parts spliced by remux, no re-encode |
-| Web cut | + Erik Satie, *Gymnopédies* Nos. 1–3, perf. Michael Laucke (public domain) |
-
-The film is available from the
-[releases page](https://github.com/Huepletic/Mandexplorer-Re-engineered/releases/latest).
-The archival master is silent; music is added only to the web release.
 
 ## What it is
 
@@ -58,8 +33,8 @@ video path, so switching to output does not switch to a different image.
   bilinear approximation (BLA) replaces the classic perturbation loop. It is
   measured at **18–20× faster** and produces **byte-identical** frames.
 - **Deterministic video.** `--reverse-video` renders every frame at full size;
-  nothing is captured from the live window. All 11,437 frames of the film are
-  unique by `framemd5`.
+  nothing is captured from the live window. All 11,437 frames of the example
+  render are unique by `framemd5`.
 - **Period-safe interior.** A pixel needs eight persistent period hits before it
   is painted as interior. The reference orbit is measured per frame, which
   removes the false flat regions that used to appear at depth.
@@ -164,7 +139,7 @@ worker pool.
 
 ## Deterministic video pipeline
 
-The final film was rendered in three parts and assembled without a lossy
+The example render was produced in three parts and assembled without a lossy
 re-encode. A few invariants make the result reproducible:
 
 - Every frame is unique; the "held frame" look in earlier cuts was keyframe
@@ -248,15 +223,14 @@ goose-port/     Go port notes (separate track)
   statistics, part-by-part render log.
 - [RFF 2 analysis](docs/RFF_2_ANALYSIS.md) — reference-orbit and perturbation
   notes.
-- [Release notes](docs/RELEASE_NOTES_v1.0.md) — film specs and checksums.
+- [Release notes](docs/RELEASE_NOTES_v1.0.md) — render specs and checksums.
 
 ## License and credits
 
 Code and documentation: MIT, © 2026 Pető Milán — see [LICENSE](LICENSE).
 
-Film score: Erik Satie, *Gymnopédies* Nos. 1–3, performed by Michael Laucke.
-Public domain, via Wikimedia Commons. The archival master is silent; the score
-is mixed only into the web cut.
+The web cut uses Erik Satie's *Gymnopédies* Nos. 1–3, performed by Michael
+Laucke (public domain, via Wikimedia Commons). The archival master is silent.
 
 The Mandelbrot set image itself is mathematics, not a copyrighted work. The
 palette and the rendered frames are produced by this program.
